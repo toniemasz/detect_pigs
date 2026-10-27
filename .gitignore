@@ -1,0 +1,42 @@
+# Lokalne środowiska, cache i IDE
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.idea/
+.DS_Store
+
+# Artefakty budowania pakietu Python
+/build/
+/dist/
+*.egg-info/
+
+# Dane i artefakty w katalogu głównym; src/models/ pozostaje kodem
+/data/
+/models/
+/results/
+/runs/
+*.pt
+*.pth
+*.mp4
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*.db
+*.db-*
+*.log
+
+# Sekrety; przykładowa konfiguracja pozostaje wersjonowana
+.env
+.env.*
+!.env.example
+!.env.sample
+
+# Obrazy poza katalogami danych mogą być dokumentacją lub fixture'ami testów.
