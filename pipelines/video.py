@@ -156,6 +156,8 @@ def extract_frames(recording_id, interval_seconds=3, *, allow_missing=False, use
     """Numery od zera. Osobny JPG+JSON i dziennik umożliwiający bezpieczne wznowienie."""
     import cv2
     ident = canonical_id(recording_id)
+    if overwrite and (extraction_folder(ident) / 'labels').exists():
+        raise ValueError('Ekstrakcja zawiera zaimportowane etykiety. Nadpisanie zablokowane; najpierw zabezpiecz i świadomie zweryfikuj anotacje.')
     if type(interval_seconds) not in (int, float) or not math.isfinite(interval_seconds) or interval_seconds <= 0:
         raise ValueError('Interwał musi być dodatni i skończony')
     records = read_registry()
