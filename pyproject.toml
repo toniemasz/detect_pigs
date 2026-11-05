@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=65"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "detect-pigs"
+version = "0.1.0"
+description = "Lokalne nagrania, metadane i klatki do Ultralytics Platform"
+requires-python = ">=3.11,<3.14"
+dependencies = ["opencv-python>=4.9,<5", "streamlit>=1.35,<2"]
+
+[project.optional-dependencies]
+test = ["pytest>=8,<10"]
+
+[tool.setuptools.packages.find]
+include = ["pipelines*", "configs*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-ra"
+

@@ -1,129 +1,139 @@
-# detect_pigs
+# detect_pigs — nagrania → metadane → JPG/JSON → Ultralytics Platform
 
-Lokalny projekt Python do zarządzania nagraniami świń, ekstrakcji klatek,
-preanotacji YOLO i synchronizacji zatwierdzonych etykiet z Label Studio.
-Bez GUI. Źródła pozostają na dysku, metadane i historia w SQLite.
+Projekt przygotowuje lokalnie klatki do ręcznego oznaczania na [Ultralytics Platform](https://platform.ultralytics.com/home). Ten proces nie korzysta z FiftyOne ani Label Studio. Nie wymaga modelu i niczego sam nie wysyła.
 
-## Instalacja
+## 1. Uruchom interfejs przez Pythona
 
-Python 3.11 lub 3.12; środowisko należy wybrać również jako interpreter PyCharm.
+W PyCharm wybierz interpreter `.venv/bin/python` projektu `detect_pigs`. Przy pierwszym przygotowaniu środowiska zainstaluj zależności z katalogu projektu:
 
 ```sh
-python3 -m venv .venv
+cd /Users/tomaszfirlej/PycharmProjects/detect_pigs
 source .venv/bin/activate
-python -m pip install -e '.[test]'
-# Tylko gdy potrzebujesz inferencji rzeczywistego modelu:
-python -m pip install -e '.[yolo]'
+python -m pip install -e .
 ```
 
-Na tej maszynie uruchomiono testy w Pythonie 3.11, OpenCV 4.11 i PyAV 16.1.
-Lokalne `.venv` wykorzystuje istniejące pakiety systemowe; powyższe polecenia
-pozwalają odtworzyć odrębne środowisko. Label Studio i jego SDK ML Backend
-instaluj w osobnym środowisku, zgodnie z [instrukcją integracji](docs/LABEL_STUDIO.md).
-Nie pobieramy wag automatycznie: przekaż istniejący plik modelu z klasą `pig`
-lub dopasuj `classes` **przed pierwszym uruchomieniem**.
+Nie powtarzaj instalacji, jeżeli zależności już działają. Wymagany Python 3.11–3.13. Streamlit i OpenCV są zależnościami tego etapu; nie trzeba instalować pakietów do treningu.
 
-## Szybki start
-
-1. Dostosuj `configs/settings.yaml` i skopiuj/uzupełnij
-   `configs/recording.example.yaml`. Czas nagrania musi mieć offset strefy.
-2. Zarejestruj istniejący plik (bez przenoszenia ani kopiowania źródła):
-
-   ```sh
-   python scripts/01_register_recording.py --source /absolute/video.mp4 --metadata configs/recording.example.yaml --dry-run
-   python scripts/01_register_recording.py --source /absolute/video.mp4 --metadata configs/recording.example.yaml
-   ```
-
-3. Użyj zwróconego ID; interwał i ROI można zmienić w `configs/extraction.yaml`:
-
-   ```sh
-   python scripts/02_extract_frames.py --recording-id REC_000001
-   python scripts/03_select_frames.py --recording-id REC_000001 --method interval --threshold 3
-   ```
-
-4. Opcjonalnie wykonaj preanotację (parametry w `configs/models.yaml`):
-
-   ```sh
-   python scripts/05_predict_frames.py --recording-id REC_000001 --model-path models/best.pt
-   ```
-
-5. Uruchom/skonfiguruj Label Studio, ustaw `LABEL_STUDIO_API_KEY` w środowisku,
-   udostępnij katalog `data` według [LABEL_STUDIO](docs/LABEL_STUDIO.md), następnie:
-
-   ```sh
-   python scripts/04_import_label_studio.py --recording-id REC_000001
-   ```
-
-6. W Label Studio popraw i zapisz anotacje. Przejrzyj wynik, odczytaj ID anotacji
-   z API zadania i jawnie zatwierdź konkretną wersję:
-
-   ```sh
-   python scripts/08_approve_annotation.py --frame-id REC_000001_F000000000 --annotation-id 123 --reviewer tomasz
-   python scripts/06_sync_annotations.py
-   python scripts/07_validate_dataset.py
-   python scripts/10_report.py --recording-id REC_000001
-   ```
-
-7. Po walidacji przygotuj niezmienny snapshot YOLO:
-
-   ```sh
-   python scripts/09_prepare_dataset.py --output data/datasets/v1
-   ```
-
-   Podział odbywa się według nagrania. Przy małej liczbie nagrań część splitów
-   pozostaje pusta; przed treningiem dodaj niezależne źródła. Trening nie jest
-   wykonywany przez ten projekt.
-
-Każdy skrypt obsługuje `--help`, `--config` i `--dry-run` (dla odczytów bez efektu).
-Skrypty uruchomisz także z PyCharm po instalacji pakietu w interpreterze projektu.
-Wyniki są wypisywane jako JSON, logi na stderr. Walidacja/błędy synchronizacji
-zwracają niezerowy kod zakończenia.
-
-## API Pythona
-
-```python
-from pipelines import extract_frames, get_frame_lineage, sync_annotations
-
-frames = extract_frames("REC_000001", interval_seconds=3, roi=None)
-print(get_frame_lineage(frames[0].frame_id))
-report = sync_annotations()  # tylko jawnie zatwierdzone wersje
-```
-
-`python scripts/00_run_until_review.py --source /absolute/video.mp4 --metadata configs/recording.example.yaml`
-wykonuje rejestrację, ekstrakcję i import, po czym zatrzymuje się na ręcznej
-anotacji. `--model-path` włącza opcjonalną preanotację. Ten skrypt nie zatwierdza
-ani nie synchronizuje etykiet. Alternatywnie: `python -m pipelines <akcja> ...`.
-
-## Testy i bezpieczeństwo
+Następnie uruchom `pipelines/01_metadata.py` przyciskiem **Run** w PyCharm lub:
 
 ```sh
-python -m pytest tests/test_frames.py -q
-python -m pytest -q
+python pipelines/01_metadata.py
 ```
 
-Testy tworzą własne filmy/bazy w katalogach tymczasowych i używają kontrolowanego
-API oraz predyktora. Nie potrzebują Twoich nagrań, wag ani serwera. Rzeczywista
-inferencja YOLO, lokalny serwer Label Studio i SDK ML wymagają osobnej weryfikacji
-w środowisku użytkownika. Nie wykonano automatycznych połączeń do jego serwera.
+Alternatywa: `python -m streamlit run pipelines/01_metadata.py`.
 
-Źródła nie są nadpisywane ani usuwane. Synchronizacja kopiuje klatki, wersjonuje
-anotacje i zachowuje stare etykiety w `data/backups/labels/`. Nie zastępuje to
-pełnego backupu: kopię SQLite wykonuj przez SQLite backup API przy zatrzymanych
-writerach pipeline'ów i archiwizuj ją razem z danymi oraz konfiguracją.
-Migracje istniejących schematów wymagają jawnej implementacji; nieznana wersja
-bazy jest odrzucana. Sekrety w zmiennych środowiskowych, nie w YAML ani Git.
+## 2. Wrzuć filmy i uzupełnij braki
 
-## Dokumentacja
+1. Skopiuj oryginalne nagrania do `data/videos/`. Obsługiwane rozszerzenia: MP4, MOV, AVI, MKV, M4V, WEBM; odczyt zależy od kodeka dostępnego w OpenCV.
+2. Otwórz interfejs. Przy starcie wykryje nowe filmy; po dodaniu następnych kliknij **Wczytaj nowe nagrania / odśwież**.
+3. Program nadaje stabilne ID `rec_0001` itd. i odczytuje nagłówki techniczne. Nie zgaduje daty, lokalizacji, kamery ani liczby świń z nazwy pliku.
+4. Widok **Tylko nagrania z brakami** pokazuje, co trzeba uzupełnić. Wybierz nagranie, wpisz znane metadane i kliknij **Zapisz metadane z backupem**.
+5. Puste pole to `null`; liczba `0` oznacza potwierdzone zero świń. Pole opisu jest opcjonalne. Wymagane pola ustawiono w `configs/settings.py`.
 
-- [AGENTS](AGENTS.md) — krótki kontekst i zasady pracy agentów.
-- [Architektura](docs/ARCHITECTURE.md), [model danych](docs/DATA_MODEL.md).
-- [Pipeline'y](docs/PIPELINES.md), [cykl życia](docs/DATA_LIFECYCLE.md).
-- [Label Studio](docs/LABEL_STUDIO.md), [przykład GoPro](docs/EXAMPLES.md).
-- [Decyzje](docs/DECISIONS.md).
+Rejestr to `data/metadata/recordings.json`. Zapis zachowuje poprzednią wersję w `data/backups/`. Nie zmieniaj jednocześnie rejestru w innym procesie. Nie przenoś i nie zastępuj zarejestrowanych filmów; brak źródła zostanie zgłoszony.
 
-Do rutynowego wyszukiwania używaj `rg --files` i `rg -n 'wzorzec' src/`.
-`.ignore` pomija dane, wagi i obrazy (z wyjątkiem ilustracji w `docs/`),
-`.gitignore` chroni lokalne artefakty i sekrety. Kod `src/models/` pozostaje widoczny.
-Dane można wskazać jawnie przez `rg --no-ignore ... data/konkretny_plik.txt`.
-Aby ograniczyć kontekst agentów, zlecaj konkretny wynik, wskazuj ścieżki i kryteria
-akceptacji; odwołuj się do dokumentów zamiast wklejać je ponownie.
+Wykrywanie nowych filmów nie oblicza pełnych SHA256 wielogigabajtowych źródeł; zachowuje ich parametry oraz rozmiar/czas modyfikacji. Sumy kontrolne JPG są obliczane podczas ekstrakcji.
+
+## 3. Podziel nagranie na klatki
+
+Po zapisaniu metadanych uruchom drugi skrypt:
+
+```sh
+python pipelines/02_extract_frames.py --recording rec_0001 --interval-seconds 3
+```
+
+`rec_0001` zastąp ID wybranego nagrania. W PyCharm otwórz `pipelines/02_extract_frames.py`, ustaw w konfiguracji Run pole **Parameters** na `--recording rec_0001 --interval-seconds 3`, a następnie kliknij Run.
+
+Domyślnie zapisywany jest cały kadr, a brak wymaganych metadanych zatrzymuje ekstrakcję. `--allow-missing` jawnie dopuszcza zachowanie braków jako `null`; `--use-saved-roi` włącza stare zapisane ROI/maskę. Skrypt nie otwiera nowego selektora obszaru.
+
+Powstaje osobny folder:
+
+```text
+data/frames/rec_0001/
+├── extraction.json
+├── rec_0001_F00000000.jpg
+├── rec_0001_F00000000.json
+├── rec_0001_F00000072.jpg
+└── rec_0001_F00000072.json
+```
+
+Numery w przykładzie są ilustracją; rzeczywiste wynikają z FPS i wybranego interwału.
+
+**Każdy JSON klatki zawiera:** stabilne ID klatki i nagrania, nazwę JPG, indeks klatki liczony od zera, czas, wymiary, SHA256 JPG, ustawienia ekstrakcji oraz kopię metadanych nagrania, w tym liczbę świń. `pig_count` jest liczbą podaną dla nagrania, a nie liczbą obiektów widocznych na zdjęciu; `visible_pig_count` pozostaje `null` do osobnego ustalenia. Czas jest wyliczany jako numer klatki / nominalny FPS, więc przy filmach ze zmiennym FPS jest przybliżony.
+
+`extraction.json` jest dziennikiem postępu. Przerwane wykonanie można ponowić z takimi samymi ustawieniami. Zmienione metadane, źródło lub parametry nie nadpiszą poprzednich wyników. Zakończona ekstrakcja jest sprawdzana i używana ponownie.
+
+**Metadane klatek są snapshotem z chwili ekstrakcji.** Późniejsza zmiana liczby świń w rejestrze nie przepisuje starych JSON-ów. Jeżeli po ekstrakcji wykryjesz błąd metadanych, zachowaj istniejącą wersję; jawna korekta/wersjonowanie takich snapshotów wymaga osobnego kroku, którego obecnie nie ma. Dlatego uzupełniaj dane przed ekstrakcją.
+
+## 4. Utwórz paczkę do oznaczania
+
+Uruchom trzeci skrypt dla wybranych ukończonych nagrań:
+
+```sh
+python pipelines/03_export_ultralytics.py --name kojce_v1 --recordings rec_0001 rec_0002
+```
+
+W PyCharm otwórz `pipelines/03_export_ultralytics.py` i ustaw **Parameters** na `--name kojce_v1 --recordings rec_0001 rec_0002`. Użyj własnych ID i nowej nazwy paczki.
+
+```text
+data/exports/kojce_v1/
+├── images.zip        # wysyłasz na platformę — tylko JPG
+├── manifest.json     # zachowujesz lokalnie — wszystkie powiązania
+└── metadata/         # zachowujesz lokalnie — JSON-y klatek i ekstrakcji
+```
+
+Program sprawdza kompletność i SHA256 zdjęć przed spakowaniem. Nie tworzy pustych etykiet YOLO, ponieważ zdjęcia nie są jeszcze oznaczone. Nie nadpisuje paczki o istniejącej nazwie. Manifest wymienia także grupy klatek o identycznej zawartości — deduplikacja na platformie może wymagać późniejszego ręcznego rozstrzygnięcia ich powiązań.
+
+Zrób kopię całego folderu paczki na innym dysku, razem z oryginalnymi nagraniami i rejestrem. `data/` jest ignorowany przez Git.
+
+## 5. Ręcznie wyślij do Ultralytics
+
+1. Otwórz Ultralytics Platform; przejdź do **Annotate → New Dataset**.
+2. Wybierz zadanie detekcji i utwórz dataset z klasą `pig`, zgodnie z interfejsem platformy.
+3. Wyślij przygotowany `images.zip` jako nieoznaczone zdjęcia. Nie wysyłaj lokalnego `manifest.json` jako anotacji.
+4. Sprawdź po przetworzeniu liczbę zdjęć i dostępność ich oryginalnych nazw. Nie zmieniaj nazw zdjęć ręcznie.
+5. Oznaczaj zdjęcia w narzędziu Ultralytics. Ten etap wykonujesz samodzielnie.
+
+Platforma obsługuje surowe zdjęcia/archiwa i może normalizować obrazy oraz automatycznie zmieniać przydziały train/val. Nie traktuj przydziałów utworzonych przy uploadzie jako zatwierdzonego eksperymentalnego podziału nagrań. Szczegóły: [oficjalna dokumentacja datasetów](https://docs.ultralytics.com/platform/data/datasets).
+
+**Na tym kończy się obecne wdrożenie.** Automatyczny import oznaczonego eksportu i trening nie są częścią tego etapu.
+
+## 6. Jak później zachować metadane przy eksporcie
+
+- Zostaw lokalnie wszystkie JPG/JSON, `manifest.json` i `metadata/`. Nie zakładaj, że platforma przechowa i zwróci własne pliki JSON.
+- Nazwa `rec_0001_F00000072.jpg` jest podstawowym kluczem powiązania; etykieta YOLO powinna mieć ten sam rdzeń nazwy. Sam TXT YOLO przechowuje klasy i współrzędne, nie metadane nagrania.
+- Po oznaczaniu pobierz także **wersjonowany snapshot NDJSON** datasetu. Aktualna dokumentacja platformy opisuje w nim m.in. pola `file`, adnotacje, podział i opcjonalne metadane. Zachowaj go obok lokalnego manifestu; nie opieraj archiwum wyłącznie na podpisanych adresach URL zdjęć.
+- Platforma może ponownie kodować JPG. **SHA256 pobranego obrazu może się różnić od lokalnego mimo tej samej klatki.** Lokalny hash służy do kontroli oryginału, a nie jako jedyny klucz późniejszego łączenia.
+- Przyszły importer powinien łączyć po stabilnej nazwie/ID z manifestu i sprawdzać relację 1:1, brakujące/nieznane nazwy, duplikaty oraz zgodność par zdjęcie–etykieta. Przy zmienionych nazwach potrzebna jest jawna mapa: ID obrazu na platformie → lokalny frame_id, potwierdzona na małym eksporcie. Nie łącz po kolejności plików ani samym podobieństwie obrazu.
+- Zrób najpierw próbę z kilkoma klatkami: upload → oznaczenie → eksport. Potwierdź, że pole oryginalnej nazwy pozwala wrócić do lokalnego `frame_id`. Pełną partię eksportuj dopiero po sprawdzeniu tej relacji.
+- Pliki zwrócone zapisuj w nowym folderze, np. `data/imports/kojce_v1/`. Nie nadpisuj nimi lokalnych JPG ani JSON-ów. Jeżeli zmienił się rozmiar obrazu, przyszły importer musi uwzględnić układ współrzędnych etykiet.
+
+Źródło informacji o ponownym kodowaniu, nazwach i NDJSON: [dokumentacja Ultralytics Platform](https://docs.ultralytics.com/platform/data/datasets). Mechanizm automatycznego ponownego łączenia nie został jeszcze wdrożony ani sprawdzony na rzeczywistym eksporcie konta użytkownika.
+
+## Trzy skrypty — kolejność uruchamiania
+
+Wszystkie pliki startowe znajdują się w `pipelines/`. Pozostałe pliki Python w tym folderze są wspólną logiką i nie uruchamia się ich osobno.
+
+| Kolejność | Plik | Jedyna rola |
+| --- | --- | --- |
+| 1 | `pipelines/01_metadata.py` | Uruchamia Streamlit, wykrywa nowe filmy i pozwala uzupełnić metadane. |
+| 2 | `pipelines/02_extract_frames.py` | Z wybranego filmu tworzy JPG, JSON-y i dziennik ekstrakcji. |
+| 3 | `pipelines/03_export_ultralytics.py` | Sprawdza klatki i tworzy paczkę do ręcznego wysłania. |
+
+Z głównego katalogu projektu, po aktywowaniu `.venv`:
+
+```sh
+python pipelines/01_metadata.py
+python pipelines/02_extract_frames.py --recording rec_0001 --interval-seconds 3
+python pipelines/03_export_ultralytics.py --name kojce_v1 --recordings rec_0001 rec_0002
+```
+
+Etap 1 nie wyciąga klatek i nie tworzy paczek. Etap 2 wymaga ID nagrania; etap 3 wymaga nazwy paczki i ID nagrań. Kontrola JPG/JSON jest częścią ekstrakcji i pakowania — nie ma osobnego obowiązkowego kroku sprawdzania.
+
+Metadane nagrań pozostają w `data/metadata/recordings.json`, metadane klatek obok JPG w `data/frames/`, a kopie dla paczki w `data/exports/<nazwa>/metadata/`. Kod aplikacji znajduje się w skrypcie etapu 1; folder `data/metadata/` przechowuje dane, nie aplikację.
+
+## Poprzednie dane
+
+Kod dawnych integracji i poprzednie wersje zmienionych plików trafiły do `data/backups/local_workflow_*/`. Stare `data/unlabeled`, `data/labeled`, historyczne rejestry, backupy JSON i baza FiftyOne nie są usuwane. Nowa ścieżka ich nie potrzebuje i nie włącza starych klatek automatycznie do nowych paczek. Dawne instrukcje w `docs/` dotyczą historycznego przepływu; bieżące kroki opisano wyżej.
+
+Dawne skrypty rejestracji, osobnego sprawdzania, treningu oraz launcher z katalogu głównego zostały zarchiwizowane w `data/backups/pipeline_cleanup_*/`. Trening i import zwrotny z Ultralytics są poza obecnym procesem. Zachowane pliki `splits/*.json` nie są używane podczas tych trzech etapów.
