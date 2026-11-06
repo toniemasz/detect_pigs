@@ -5,13 +5,11 @@ Uruchom Run w PyCharm albo: python pipelines/01_metadata.py.
 
 
 def render_metadata():
-    import copy
-    import sys
     from pathlib import Path
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
     import streamlit as st
-    from pipelines.metadata import TEXT_FIELDS, read_registry, write_registry, missing_fields
-    from pipelines.video import discover_recordings
+    from services.recordings import TEXT_FIELDS, read_registry, update_metadata, missing_fields
+    from services.recordings import discover_recordings
+    from services.errors import BatchOperationError
     LABELS = {'recording_date': 'Data (RRRR-MM-DD)', 'farm': 'Gospodarstwo',
               'building': 'Budynek', 'pen': 'Kojec', 'camera': 'Kamera',
               'camera_position': 'Położenie kamery', 'recording_type': 'Typ nagrania',
@@ -21,10 +19,23 @@ def render_metadata():
     st.caption('Wrzuć filmy do data/videos. Braki pozostają null. Jeden zapisujący proces naraz.')
     try:
         refresh = st.button('Wczytaj nowe nagrania / odśwież')
-        if 'registry_snapshot' not in st.session_state or refresh:
-            st.session_state.discovery = discover_recordings()
+        if 'discovery' not in st.session_state:
+            st.session_state.discovery = {'added': [], 'errors': [], 'missing_sources': []}
+        if refresh:
+            try:
+                st.session_state.discovery = discover_recordings()
+            except BatchOperationError as exc:
+                st.session_state.discovery = exc.report
+                st.error(str(exc))
             st.session_state.registry_snapshot = read_registry()
             st.session_state.editor_version = st.session_state.get('editor_version', 0) + 1
+        elif 'registry_snapshot' not in st.session_state:
+            try:
+                st.session_state.registry_snapshot = read_registry()
+            except FileNotFoundError:
+                st.info('Brak rejestru. Kliknij „Wczytaj nowe nagrania / odśwież”, aby wykryć filmy.')
+                return
+            st.session_state.editor_version = 1
         for error in st.session_state.discovery['errors']:
             st.error(error)
         if st.session_state.discovery['missing_sources']:
@@ -35,7 +46,7 @@ def render_metadata():
         rows = []
         for ident, row in original.items():
             missing = missing_fields(row)
-            item = {'ID': ident, 'plik': Path(row['filepath']).name,
+            item = {'ID': ident, 'plik': Path(row['filepath']).name if row.get('filepath') else None,
                     'liczba świń': row.get('pig_count'), 'kojec': row.get('pen'),
                     'braki': ', '.join(missing)}
             if (not only_missing or missing) and query in str(item).casefold():
@@ -50,12 +61,7 @@ def render_metadata():
                                      value='' if row.get('pig_count') is None else str(row['pig_count']))
                 submitted = st.form_submit_button('Zapisz metadane z backupem')
             if submitted:
-                updated = copy.deepcopy(original)
-                updated[ident].update({f: value.strip() or None for f, value in values.items()})
-                if count.strip() and (not count.strip().isascii() or not count.strip().isdigit()):
-                    raise ValueError('Liczba świń musi być całkowita >= 0 lub pusta')
-                updated[ident]['pig_count'] = int(count.strip()) if count.strip() else None
-                write_registry(updated, expected=original)
+                updated = update_metadata(ident, values, count, expected=original)
                 st.session_state.registry_snapshot = updated
                 st.session_state.editor_version += 1
                 st.rerun()

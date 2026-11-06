@@ -1,4 +1,5 @@
-"""Natywny selektor prostokąta i wielokąta; podgląd do 960 × 540."""
+"""Natywny selektor ROI; obliczenia geometryczne udostępnia serwis klatek."""
+from services.frames import polygon_bounds as _polygon_bounds
 
 
 def select_video_roi(source, recording_id):
@@ -160,49 +161,13 @@ def _select_preview_roi(preview, recording_id):
         raise RuntimeError("Wybór ROI wymaga OpenCV z GUI. Zainstaluj opencv-python "
                            "(nie headless) zgodnie z README i uruchom lokalnie w PyCharm/terminalu.") from exc
     finally:
+        import sys
+        active_error = sys.exception()
         try:
             cv2.destroyWindow(title)
             cv2.waitKey(1)
         except cv2.error as exc:
-            import warnings
-            warnings.warn(f"Nie można zamknąć okna ROI: {exc}", RuntimeWarning)
-
-
-def _polygon_bounds(points, width, height):
-    """Prosty wielokąt bez przecięć; prostokąt obejmujący wszystkie jego piksele."""
-    import cv2
-    import numpy as np
-
-    if len(points) < 3 or any(len(p) != 2 for p in points):
-        raise ValueError("Zaznacz co najmniej 3 różne narożniki")
-    if any(type(v) is not int for p in points for v in p):
-        raise ValueError("Wierzchołki muszą być całkowitymi współrzędnymi pikseli")
-    if len({tuple(p) for p in points}) != len(points):
-        raise ValueError("Narożniki nie mogą się powtarzać")
-    if any(not (0 <= x < width and 0 <= y < height) for x, y in points):
-        raise ValueError("Wielokąt poza obrazem")
-
-    def orientation(a, b, c):
-        return (b[0]-a[0]) * (c[1]-a[1]) - (b[1]-a[1]) * (c[0]-a[0])
-
-    def on_segment(a, b, c):
-        return min(a[0], b[0]) <= c[0] <= max(a[0], b[0]) and min(a[1], b[1]) <= c[1] <= max(a[1], b[1])
-
-    n = len(points)
-    for i in range(n):
-        a, b = points[i], points[(i+1) % n]
-        for j in range(i+1, n):
-            if j == i+1 or (i == 0 and j == n-1):
-                continue
-            c, d = points[j], points[(j+1) % n]
-            o1, o2 = orientation(a, b, c), orientation(a, b, d)
-            o3, o4 = orientation(c, d, a), orientation(c, d, b)
-            if (o1 * o2 < 0 and o3 * o4 < 0) or any((
-                o1 == 0 and on_segment(a, b, c), o2 == 0 and on_segment(a, b, d),
-                o3 == 0 and on_segment(c, d, a), o4 == 0 and on_segment(c, d, b))):
-                raise ValueError("Krawędzie nie mogą się przecinać; klikaj narożniki po obwodzie")
-    vertices = np.array(points, dtype=np.int32)
-    if cv2.contourArea(vertices) < 1:
-        raise ValueError("Wielokąt musi mieć niezerową powierzchnię")
-    return list(cv2.boundingRect(vertices))
-
+            if active_error is not None:
+                active_error.add_note(f'Nie można zamknąć okna ROI: {exc}')
+            else:
+                raise RuntimeError(f'Nie można zamknąć okna ROI: {exc}') from exc

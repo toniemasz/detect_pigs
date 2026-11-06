@@ -7,14 +7,15 @@ name = "detect-pigs"
 version = "0.1.0"
 description = "Lokalne nagrania, metadane i klatki do Ultralytics Platform"
 requires-python = ">=3.11,<3.14"
-dependencies = ["opencv-python>=4.9,<5", "streamlit>=1.35,<2", "PyYAML>=6,<7"]
+dependencies = ["opencv-python>=4.9,<5", "PyYAML>=6,<7", "streamlit>=1.35,<2"]
 
 [project.optional-dependencies]
 test = ["pytest>=8,<10"]
 train = ["ultralytics==8.4.199"]
+notebook = ["ipykernel>=6,<8"]
 
 [tool.setuptools.packages.find]
-include = ["pipelines*", "configs*"]
+include = ["pipelines*", "configs*", "services*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

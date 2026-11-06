@@ -6,9 +6,20 @@ from zipfile import ZipFile
 import pytest
 
 from configs import settings
-from pipelines.common import digest
-from pipelines.import_ultralytics import class_mapping, import_annotations, validate_box
-from pipelines.metadata import write_registry
+from services.io import digest
+from services.annotations import class_mapping, import_annotations as service_import, validate_box
+from services.errors import BatchOperationError
+from pipelines.import_dialog import show_report
+
+
+def import_annotations(*args, **kwargs):
+    try:
+        report = service_import(*args, **kwargs)
+    except BatchOperationError as exc:
+        report = exc.report
+    show_report(report)
+    return report
+from services.recordings import write_registry
 
 BOX = [0, .5, .5, .2, .2]
 
@@ -237,23 +248,23 @@ def test_changed_image_or_export_manifest_is_rejected(local):
 
 
 def test_cancel_and_confirm_picker(local, monkeypatch):
-    import pipelines.import_ultralytics as module
+    import pipelines.import_dialog as module
     monkeypatch.setattr(module, 'choose_source', lambda: None)
-    assert import_annotations() is None
+    assert module.import_from_dialog() is None
     path = source(local, 1)
     monkeypatch.setattr(module, 'choose_source', lambda: path)
     monkeypatch.setattr(module, 'confirm_annotations', lambda: False)
-    assert import_annotations() is None
+    assert module.import_from_dialog() is None
     assert not label().exists()
     monkeypatch.setattr(module, 'confirm_annotations', lambda: True)
-    assert import_annotations()['recordings']['rec_0001']['added'] == 1
+    assert module.import_from_dialog()['recordings']['rec_0001']['added'] == 1
 
 
 def test_overwrite_extraction_protects_annotations(local):
-    from pipelines.video import extract_frames
+    from services.frames import rebuild_extraction
     path = source(local, 1)
     import_annotations(path, confirmed=True)
     before = label().read_bytes()
     with pytest.raises(ValueError, match='etykiety'):
-        extract_frames('rec_0001', overwrite=True)
+        rebuild_extraction('rec_0001')
     assert label().read_bytes() == before

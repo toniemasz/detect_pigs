@@ -5,9 +5,10 @@ import zipfile
 from pathlib import Path
 import pytest
 from configs import settings
-from pipelines.metadata import read_registry, write_registry, missing_fields
-from pipelines.video import discover_recordings, extract_frames, verify_extraction
-from pipelines.upload import export_upload
+from services.recordings import read_registry, write_registry, missing_fields
+from services.recordings import discover_recordings
+from services.frames import extract_frames, resume_extraction, rebuild_extraction, verify_extraction
+from services.exports import export_recordings
 
 
 @pytest.fixture
@@ -47,7 +48,10 @@ def test_discovery_and_missing_nulls(local):
     row['pig_count']=0
     assert 'pig_count' not in missing_fields(row)
     (local.parent/'broken.mp4').write_bytes(b'not a video')
-    report=discover_recordings()
+    from services.errors import BatchOperationError
+    with pytest.raises(BatchOperationError) as failure:
+        discover_recordings()
+    report=failure.value.report
     assert report['errors'] and report['added']==[]
     assert len(read_registry())==1
     with pytest.raises(ValueError,match='metadane'):extract_frames(ident,.3)
@@ -65,14 +69,14 @@ def test_frames_have_metadata_and_are_idempotent(local):
     assert all(r['pig_count']==12 and r['visible_pig_count'] is None for _,_,r in rows)
     assert all(r['recording_metadata']['recording_id']==ident for _,_,r in rows)
     times=[p.stat().st_mtime_ns for image,sidecar,_ in rows for p in (image,sidecar)]
-    assert extract_frames(ident,.3)['already_complete']
+    assert resume_extraction(ident)['already_complete']
     assert times==[p.stat().st_mtime_ns for image,sidecar,_ in rows for p in (image,sidecar)]
-    with pytest.raises(ValueError,match='Zmieniono'):extract_frames(ident,.5)
+    with pytest.raises(FileExistsError):extract_frames(ident,.5)
     records=read_registry();records[ident]['pig_count']=13;write_registry(records)
-    with pytest.raises(ValueError,match='Zmieniono'):extract_frames(ident,.3)
+    with pytest.raises(ValueError,match='Zmieniono'):resume_extraction(ident)
     assert local.read_bytes()==original
     # Paczka zachowuje historyczny snapshot, nie późniejszą edycję rejestru.
-    folder=export_upload('fixture',[ident])
+    folder=export_recordings([ident], name='fixture')
     manifest=json.loads((folder/'manifest.json').read_text())
     assert manifest['frame_count']==4
     assert all(row['pig_count']==12 for row in manifest['frames'].values())
@@ -81,62 +85,50 @@ def test_frames_have_metadata_and_are_idempotent(local):
         assert all(name.endswith('.jpg') for name in archive.namelist())
         assert all(archive.read(image.name)==image.read_bytes() for image,_,_ in rows)
     assert len(list((folder/'metadata').glob('*.json')))==5
-    with pytest.raises(FileExistsError):export_upload('fixture',[ident])
+    with pytest.raises(FileExistsError):export_recordings([ident], name='fixture')
 
 
-def test_export_modes_history_and_new_extraction(local):
-    from pipelines.upload import exported_extractions, run_export
+def test_export_selection_history_and_new_extraction(local):
+    from services import exports
     ident = register(local)
-    assert run_export(mode='pending', recording_ids=[]) is None
+    assert exports.pending_recordings() == []
     extract_frames(ident, .5)
-    first = run_export(mode='pending', recording_ids=[], name='first')
-    manifest = json.loads((first / 'manifest.json').read_text())
-    assert manifest['export_path'] == str(first.resolve())
-    assert manifest['recording_ids'] == [ident]
-    assert exported_extractions([ident]) == {ident: [first.resolve()]}
-    assert run_export(mode='pending', recording_ids=[], name='nothing') is None
-    second = run_export(mode='all', recording_ids=[], name='second')
-    assert len(exported_extractions([ident])[ident]) == 2
-    third = run_export(mode='selected', recording_ids=[ident, ident])
-    assert third.name.startswith('export_') and third.is_dir()
-    with pytest.raises(FileExistsError):
-        run_export(mode='selected', recording_ids=[ident], name='first')
-    with pytest.raises(ValueError, match='Nieznane'):
-        run_export(mode='selected', recording_ids=['rec_9999'], name='unknown')
-    extract_frames(ident, .25, overwrite=True)
-    assert exported_extractions([ident]) == {ident: []}
-    updated = run_export(mode='pending', recording_ids=[], name='updated')
+    first = exports.export_recordings(exports.pending_recordings(), name='first')
+    assert exports.exported_extractions([ident]) == {ident: [first.resolve()]}
+    assert exports.pending_recordings() == []
+    second = exports.export_recordings(exports.completed_recordings(), name='second')
+    assert len(exports.exported_extractions([ident])[ident]) == 2
+    with pytest.raises(FileExistsError): exports.export_recordings([ident], name='first')
+    with pytest.raises(ValueError, match='Nieznane'): exports.export_recordings(['rec_9999'], name='unknown')
+    rebuild_extraction(ident, .25)
+    assert exports.exported_extractions([ident]) == {ident: []}
+    updated = exports.export_recordings(exports.pending_recordings(), name='updated')
     assert json.loads((updated / 'manifest.json').read_text())['frame_count'] == 4
-    assert first.is_dir() and second.is_dir() and third.is_dir()
+    assert first.is_dir() and second.is_dir()
     (updated / 'images.zip').unlink()
-    assert exported_extractions([ident]) == {ident: []}
-    replacement = run_export(mode='pending', recording_ids=[], name='replacement')
-    assert (replacement / 'images.zip').is_file()
+    assert exports.pending_recordings() == [ident]
 
 
 def test_export_launcher_uses_inline_parameters(monkeypatch):
     import runpy
-    from pipelines import upload
+    from services import exports
     calls = []
-    monkeypatch.setattr(upload, 'run_export', lambda **kwargs: calls.append(kwargs))
-    namespace = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'pipelines/03_export_ultralytics.py'),
-                              run_name='__main__')
-    assert calls == [{'mode': namespace['MODE'], 'recording_ids': namespace['RECORDING_IDS'],
-                      'name': namespace['EXPORT_NAME']}]
-
+    monkeypatch.setattr(exports, 'export_recordings', lambda ids, name=None: calls.append((ids, name)))
+    namespace = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'pipelines/03_export_ultralytics.py'), run_name='__main__')
+    assert calls == [(namespace['RECORDING_IDS'], namespace['EXPORT_NAME'])]
 
 def test_resume_after_interruption(local,monkeypatch):
-    from pipelines import video
+    from services import frames as video
     ident=register(local)
-    actual=video._write_new
+    actual=video.write_new
     def fail_before_jpg(path,content):
         if path.suffix=='.jpg':raise OSError('simulated interruption')
         return actual(path,content)
-    monkeypatch.setattr(video,'_write_new',fail_before_jpg)
+    monkeypatch.setattr(video,'write_new',fail_before_jpg)
     with pytest.raises(OSError):extract_frames(ident,.3)
-    with pytest.raises(ValueError):export_upload('incomplete',[ident])
-    monkeypatch.setattr(video,'_write_new',actual)
-    assert extract_frames(ident,.3)['frames']==4
+    with pytest.raises(ValueError):export_recordings([ident], name='incomplete')
+    monkeypatch.setattr(video,'write_new',actual)
+    assert resume_extraction(ident)['frames']==4
     assert len(verify_extraction(ident)[1])==4
 
 
@@ -144,14 +136,14 @@ def test_overwrite_replaces_only_selected_frames(local):
     ident = register(local)
     original = local.read_bytes()
     extract_frames(ident, .3)
-    exported = export_upload('before_overwrite', [ident])
+    exported = export_recordings([ident], name='before_overwrite')
     archive = (exported / 'images.zip').read_bytes()
     folder = settings.DATA / 'frames' / ident
     (folder / 'obsolete.jpg').write_bytes(b'old frame')
     other = settings.DATA / 'frames' / 'rec_0002'
     other.mkdir()
     (other / 'keep.jpg').write_bytes(b'keep')
-    result = extract_frames(ident, .5, overwrite=True)
+    result = rebuild_extraction(ident, .5)
     assert result['frames'] == 2 and not result['already_complete']
     assert not (folder / 'obsolete.jpg').exists()
     plan, rows = verify_extraction(ident)
@@ -165,35 +157,18 @@ def test_overwrite_replaces_only_selected_frames(local):
     write_registry(records)
     manifest = (folder / 'extraction.json').read_bytes()
     with pytest.raises(ValueError, match='metadane'):
-        extract_frames(ident, 1, overwrite=True)
+        rebuild_extraction(ident, 1)
     assert (folder / 'extraction.json').read_bytes() == manifest
 
 
-@pytest.mark.parametrize('mode, expected', [
-    ('selected', ['rec_0002']), ('pending', ['rec_0002']),
-    ('all', ['rec_0001', 'rec_0002']),
-])
-def test_extract_launcher_uses_inline_parameters(monkeypatch, mode, expected):
+def test_extract_launcher_import_does_not_process_data(monkeypatch):
     import runpy
+    from services import frames
+    def unexpected(*args, **kwargs): pytest.fail('Import launchera nie może wykonywać ekstrakcji.')
+    monkeypatch.setattr(frames, 'extract_frames', unexpected)
     namespace = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'pipelines/02_extract_frames.py'))
-    from pipelines.extraction import run_extraction
-    from pipelines import metadata, video
-    namespace['MODE'] = mode
-    namespace['RECORDING_IDS'] = ['rec_0002', 'rec_0002']
-    namespace['INTERVAL_SECONDS'] = .7
-    namespace['OVERWRITE'] = True
-    namespace['ALLOW_MISSING'] = True
-    namespace['USE_SAVED_ROI'] = False
-    monkeypatch.setattr(metadata, 'read_registry', lambda: {'rec_0001': {}, 'rec_0002': {}})
-    monkeypatch.setattr(video, 'pending_recordings', lambda: ['rec_0002'])
-    calls = []
-    monkeypatch.setattr(video, 'extract_frames', lambda *args, **kwargs: calls.append((args, kwargs)))
-    run_extraction(mode=namespace['MODE'], recording_ids=namespace['RECORDING_IDS'],
-                   interval_seconds=namespace['INTERVAL_SECONDS'],
-                   overwrite=namespace['OVERWRITE'], allow_missing=namespace['ALLOW_MISSING'],
-                   select_roi=namespace['SELECT_ROI'], use_saved_roi=namespace['USE_SAVED_ROI'])
-    assert calls == [((ident, .7), {'allow_missing': True, 'select_roi': True, 'use_saved_roi': False,
-                                 'overwrite': True}) for ident in expected]
+    assert namespace['RECORDING_IDS'] == ['rec_0001']
+    assert 'OVERWRITE' not in namespace and 'MODE' not in namespace
 
 
 def test_interactive_roi_crop_resume_and_cancel(local, monkeypatch):
@@ -205,20 +180,20 @@ def test_interactive_roi_crop_resume_and_cancel(local, monkeypatch):
         selections.append(frame.shape)
         return (2, 3, 16, 12)
     monkeypatch.setattr(roi, '_select_preview_roi', select)
-    result = extract_frames(ident, .5, select_roi=True)
+    result = extract_frames(ident, .5, roi=roi.select_video_roi(local, ident))
     assert result['frames'] == 2
     assert selections == [(32, 32, 3)]
     assert read_registry()[ident]['extraction_roi'] == [2, 3, 16, 12]
     plan, rows = verify_extraction(ident)
     assert plan['config']['roi'] == [2, 3, 16, 12]
     assert all(cv2.imread(str(image)).shape[:2] == (12, 16) for image, _, _ in rows)
-    assert extract_frames(ident, .5, select_roi=True)['already_complete']
+    assert resume_extraction(ident)['already_complete']
     assert len(selections) == 1
     manifest = (settings.DATA / 'frames' / ident / 'extraction.json')
     original = manifest.read_bytes()
     monkeypatch.setattr(roi, '_select_preview_roi', lambda *args: None)
     with pytest.raises(ValueError, match='anulowano'):
-        extract_frames(ident, .5, select_roi=True, overwrite=True)
+        rebuild_extraction(ident, .5, roi=roi.select_video_roi(local, ident))
     assert manifest.read_bytes() == original
 
 
@@ -228,7 +203,7 @@ def test_polygon_selection_crops_masks_and_saves(local, monkeypatch):
     ident = register(local)
     polygon = [[2, 3], [18, 3], [2, 15]]
     monkeypatch.setattr(roi, '_select_preview_roi', lambda *args: {'polygon': polygon})
-    extract_frames(ident, .5, select_roi=True)
+    extract_frames(ident, .5, **roi.select_video_roi(local, ident))
     plan, rows = verify_extraction(ident)
     assert plan['config']['roi'] == [2, 3, 17, 13]
     assert plan['config']['polygon'] == polygon
@@ -237,7 +212,7 @@ def test_polygon_selection_crops_masks_and_saves(local, monkeypatch):
     assert image.shape[:2] == (13, 17)
     assert image[1, 1].min() > 90
     assert image[11, 15].max() < 10
-    assert extract_frames(ident, .5, use_saved_roi=True)['already_complete']
+    assert resume_extraction(ident)['already_complete']
 
 
 @pytest.mark.parametrize('damage',['jpg','sidecar','missing'])
@@ -252,7 +227,7 @@ def test_corruption_blocks_upload(local,damage):
         row['pig_count']=999
         sidecar.write_text(json.dumps(row))
     with pytest.raises((ValueError,OSError)):
-        export_upload('bad',[ident])
+        export_recordings([ident], name='bad')
     assert not (settings.DATA/'exports/bad').exists()
 
 
@@ -268,7 +243,7 @@ def test_nulls_explicit_and_no_services(local,monkeypatch):
     extract_frames(ident,.5,allow_missing=True)
     _,rows=verify_extraction(ident)
     assert all(row['pig_count'] is None for _,_,row in rows)
-    export_upload('offline',[ident])
+    export_recordings([ident], name='offline')
 
 
 def test_changed_source_is_rejected(local):
@@ -285,6 +260,9 @@ def test_streamlit_edits_metadata_only(local):
     app=Path(__file__).resolve().parents[1]/'pipelines/01_metadata.py'
     at=AppTest.from_file(str(app), default_timeout=15).run()
     assert not at.exception and not at.error
+    assert not (settings.DATA / 'metadata/recordings.json').exists()
+    next(b for b in at.button if b.label == 'Wczytaj nowe nagrania / odśwież').click().run()
+    assert not at.exception and not at.error
     values={'Data (RRRR-MM-DD)':'2026-01-01','Gospodarstwo':'test farm',
             'Budynek':'A','Kojec':'1','Kamera':'test camera',
             'Położenie kamery':'top','Typ nagrania':'pen',
@@ -297,3 +275,55 @@ def test_streamlit_edits_metadata_only(local):
     assert not any(b.label in ('Rozpocznij ekstrakcję', 'Utwórz images.zip i lokalny manifest') for b in at.button)
     assert not (settings.DATA/'frames').exists()
     assert not (settings.DATA/'exports').exists()
+
+
+def test_export_reviewed_zip_import_and_prepare_yolo_lists(local, monkeypatch):
+    """Dwa syntetyczne nagrania przechodzą przez etapy 02–05, bez modelu i okien."""
+    import runpy
+    import cv2
+    import numpy as np
+    import yaml
+    from pipelines import import_dialog
+    from services.datasets import prepare_dataset, verify_dataset
+
+    train = register(local)
+    other = local.with_name('second.avi')
+    writer = cv2.VideoWriter(str(other), cv2.VideoWriter_fourcc(*'MJPG'), 10, (32, 32))
+    assert writer.isOpened()
+    try:
+        for _ in range(5):
+            writer.write(np.full((32, 32, 3), 111, dtype=np.uint8))
+    finally:
+        writer.release()
+    val, = discover_recordings()['added']
+    records = read_registry()
+    records[val].update(recording_date='2026-01-02', farm='test farm', building='A',
+                        pen='2', camera='test camera', camera_position='top',
+                        recording_type='pen', pig_count=2)
+    write_registry(records)
+    for ident in (train, val):
+        extract_frames(ident, .5, roi=[2, 2, 16, 16])
+    package = export_recordings([train, val], name='for_review')
+    annotated_zip = settings.ROOT / 'reviewed.zip'
+    with zipfile.ZipFile(package / 'images.zip') as exported, zipfile.ZipFile(annotated_zip, 'w') as annotated:
+        annotated.writestr('data.yaml', 'names: [pig]\n')
+        for ident in (train, val):
+            image = f'{ident}_F00000000.jpg'
+            assert image in exported.namelist()
+            annotated.writestr(f'labels/train/{Path(image).stem}.txt', '0 .5 .5 .2 .2\n')
+
+    monkeypatch.setattr(import_dialog, 'choose_source', lambda: annotated_zip)
+    monkeypatch.setattr(import_dialog, 'confirm_annotations', lambda: True)
+    script = Path(__file__).resolve().parents[1] / 'pipelines/04_import_ultralytics.py'
+    runpy.run_path(str(script), run_name='__main__')
+    split = settings.ROOT / 'configs/split.yaml'
+    split.parent.mkdir()
+    split.write_text(yaml.safe_dump({'train': [train], 'val': [val], 'test': []}))
+    run = prepare_dataset('test_zip')
+    data = yaml.safe_load(verify_dataset(run).read_text())
+    for part, ident in [('train', train), ('val', val)]:
+        entries = (run / 'dataset' / data[part]).read_text().splitlines()
+        assert entries == [f'./images/{part}/{ident}_F00000000.jpg']
+        link = run / 'dataset/labels' / part / f'{ident}_F00000000.txt'
+        assert link.is_symlink() and link.resolve().parent == settings.DATA / 'frames' / ident / 'labels'
+    assert 'test' not in data

@@ -2,9 +2,10 @@ import copy
 import json
 import pytest
 from configs import settings
-from pipelines.metadata import (read_registry, write_registry, validate_registry,
-                                validate_split, frame_recording_id)
-from pipelines.common import load_recordings, save_recordings
+from services.recordings import (read_registry, write_registry, validate_registry,
+                                frame_recording_id)
+from services.datasets import validate_split
+from services.recordings import load_recordings, save_recordings
 
 
 @pytest.fixture

@@ -1,12 +1,14 @@
 import json
+import pytest
 
 from configs import settings
-from pipelines.common import load_recordings, save_recordings
+from services.recordings import load_recordings, save_recordings
 
 
 def test_recordings_json_is_readable_and_single_source(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "DATA", tmp_path)
-    assert load_recordings() == {}
+    with pytest.raises(FileNotFoundError):
+        load_recordings()
     records = {"REC_0001": {"recording_id": "REC_0001", "farm": "Gospodarstwo świń",
                             "extraction_roi": [10, 20, 300, 200], "extraction_completed": False}}
     save_recordings(records)

@@ -1,26 +1,21 @@
-"""JPG + JSON lokalnie. Nie uruchamia modeli ani usług."""
-
-# 'selected' — RECORDING_IDS; 'pending' — bez ukończonej ekstrakcji; 'all' — wszystkie.
-MODE = 'pending'
+"""Wybierz ROI i wyodrębnij klatki wskazanych nagrań."""
 RECORDING_IDS = ['rec_0001']
 INTERVAL_SECONDS = 3
-ALLOW_MISSING = False  # Pozwól zachować brakujące metadane jako null.
-SELECT_ROI = True  # Prostokąt: przeciągnij; P: wielokąt; Enter: zapisz; Esc: anuluj.
-USE_SAVED_ROI = False  # Przy SELECT_ROI = False: True używa zapisanego ROI, False całego kadru.
 
-# UWAGA: usuwa cały data/frames/<rec_ID> dla wybranych nagrań i tworzy go od nowa.
-# Nie usuwa filmów źródłowych ani wcześniejszych eksportów.
-# False wznawia przerwaną ekstrakcję; ukończone nagrania pozostawia bez zmian.
-OVERWRITE = True
-
-if __package__ in (None, ''):
-    import sys
-    from pathlib import Path
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-
+# %% Nowa ekstrakcja; istniejące klatki wymagają jawnego wznowienia lub odtworzenia.
 if __name__ == '__main__':
-    from pipelines.extraction import run_extraction
-    run_extraction(mode=MODE, recording_ids=RECORDING_IDS,
-                   interval_seconds=INTERVAL_SECONDS, allow_missing=ALLOW_MISSING,
-                   select_roi=SELECT_ROI, use_saved_roi=USE_SAVED_ROI, overwrite=OVERWRITE)
+    from services import recordings, frames
+    from services.io import absolute
+    from pipelines.roi import select_video_roi
+    records = recordings.read_registry()
+    for ident in RECORDING_IDS:
+        if ident not in records:
+            raise ValueError(f'Nieznane nagranie: {ident}')
+        selection = select_video_roi(absolute(records[ident]['filepath']), ident)
+        geometry = selection if isinstance(selection, dict) else {'roi': selection}
+        print(frames.extract_frames(ident, INTERVAL_SECONDS, **geometry))
+
+# Wznowienie: frames.resume_extraction('rec_0001')
+# Odtworzenie po wyborze ROI: frames.rebuild_extraction('rec_0001', INTERVAL_SECONDS, **geometry)
+# Bez ROI: frames.extract_frames('rec_0001', INTERVAL_SECONDS)
+# Lista nieukończonych: frames.pending_recordings(); wszystkie ID: recordings.read_registry().keys()
