@@ -8,7 +8,20 @@ from configs import settings
 
 def absolute(path):
     path = Path(path).expanduser()
-    return (path if path.is_absolute() else settings.ROOT / path).resolve()
+    path = path if path.is_absolute() else settings.ROOT / path
+    if path.is_relative_to(settings.DATA / 'videos'):
+        video_folder()
+    return path.resolve()
+
+def video_folder():
+    """Nie traktuj odłączonego dysku chmurowego jak pustego folderu lokalnego."""
+    folder = settings.DATA / 'videos'
+    if folder.is_symlink() and folder.resolve() == settings.CLOUD_VIDEOS:
+        if not settings.CLOUD_VIDEOS.is_mount():
+            raise FileNotFoundError('Filmy w chmurze są odłączone. Uruchom pipelines/00_connect_onedrive.py.')
+    if folder.is_symlink() and not folder.is_dir():
+        raise FileNotFoundError(f'Folder filmów jest niedostępny: {folder.resolve()}')
+    return folder
 
 def digest(path):
     with Path(path).open("rb") as stream:

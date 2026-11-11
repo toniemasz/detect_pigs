@@ -42,3 +42,4 @@ htmlcov/
 # Obrazy poza katalogami danych mogą być dokumentacją lub fixture'ami testów.
 
 .venv-label-studio/
+.tools/

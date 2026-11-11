@@ -16,6 +16,9 @@ from .io import digest
 from .recordings import file_identity, read_registry
 
 
+TRAINING_DIR = Path('/Users/tomaszfirlej/PycharmProjects/detect_pigs/results/training')
+
+
 def validate_split(split, records):
     """Wszystkie przydziały ręczne, na poziomie całego nagrania."""
     if not isinstance(split, dict) or set(split) != {'train', 'val', 'test'}:
@@ -162,7 +165,7 @@ def prepare_dataset(name, split=None):
     """Zapisz nowy eksperyment dopiero po sprawdzeniu wszystkich wybranych nagrań."""
     if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]*', name):
         raise ValueError('Nazwa eksperymentu może zawierać litery, cyfry, myślniki i podkreślenia.')
-    root = settings.ROOT / 'results/training'
+    root = TRAINING_DIR
     run = root / name
     if run.exists():
         raise FileExistsError(f'{run}: wybierz nową nazwę albo użyj istniejącego eksperymentu.')

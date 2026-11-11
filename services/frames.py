@@ -3,6 +3,7 @@ import copy
 import hashlib
 import json
 import math
+import time
 from datetime import datetime, timezone
 from configs import settings
 from .io import absolute, atomic_write, digest, write_new
@@ -62,9 +63,22 @@ def _prepare(recording_id, interval_seconds, roi, polygon, allow_missing):
     if missing and not allow_missing:
         raise ValueError(f'{ident}: uzupełnij metadane: {", ".join(missing)}')
     source = absolute(recording['filepath'])
-    signature = source_signature(source)
-    if recording.get('source_signature') and recording['source_signature'] != signature:
-        raise ValueError('Film zmienił się od rejestracji; sprawdź źródło, nie nadpisuj rejestru')
+    read_signature = source_signature(source)
+    signature = read_signature
+    expected = recording.get('source_signature')
+    if expected is None and (extraction_folder(ident) / 'extraction.json').exists():
+        expected = read_extraction(ident)['source_signature']
+    if expected and expected != read_signature:
+        if expected['size_bytes'] != read_signature['size_bytes'] or not recording.get('sha256'):
+            raise ValueError('Film zmienił się od rejestracji; brak potwierdzenia identycznej zawartości.')
+        print(f'{ident}: zmieniony czas pliku. Weryfikacja SHA-256 całego filmu przez odczyt strumieniowy…', flush=True)
+        if digest(source) != recording['sha256'] or source_signature(source) != read_signature:
+            raise ValueError('Zawartość filmu różni się od zarejestrowanego źródła.')
+        signature = expected
+    elif expected is None and source.is_relative_to(settings.CLOUD_VIDEOS) and recording.get('sha256'):
+        print(f'{ident}: weryfikacja SHA-256 źródła w chmurze…', flush=True)
+        if digest(source) != recording['sha256'] or source_signature(source) != read_signature:
+            raise ValueError('Zawartość filmu różni się od zarejestrowanego źródła.')
     actual = probe_video(source)
     for key, value in actual.items():
         stored = (recording.get('metadata') or {}).get(key)
@@ -85,25 +99,25 @@ def _prepare(recording_id, interval_seconds, roi, polygon, allow_missing):
     config = {'interval_seconds': float(interval_seconds), 'jpeg_quality': 95,
               'roi': roi, 'polygon': polygon}
     return {'ident': ident, 'records': records, 'recording': recording, 'source': source,
-            'signature': signature, 'actual': actual, 'config': config}
+            'signature': signature, 'read_signature': read_signature, 'actual': actual, 'config': config}
 
 
-def extract_frames(recording_id, interval_seconds=3, *, roi=None, polygon=None, allow_missing=False):
-    context = _prepare(recording_id, interval_seconds, roi, polygon, allow_missing)
-    folder = extraction_folder(context['ident'])
+def extract_frames(recording_id, interval_seconds=3, *, roi=None, polygon=None, allow_missing=False, progress=None):
+    folder = extraction_folder(recording_id)
     if folder.exists() and any(folder.iterdir()):
         raise FileExistsError(f'{folder}: wybierz jawnie wznowienie albo odtworzenie ekstrakcji.')
-    return _extract(context)
+    context = _prepare(recording_id, interval_seconds, roi, polygon, allow_missing)
+    return _extract(context, progress)
 
 
-def resume_extraction(recording_id, *, allow_missing=False):
+def resume_extraction(recording_id, *, allow_missing=False, progress=None):
     plan = read_extraction(recording_id)
     config = plan['config']
     context = _prepare(recording_id, config['interval_seconds'], config['roi'], config['polygon'], allow_missing)
-    return _extract(context)
+    return _extract(context, progress)
 
 
-def rebuild_extraction(recording_id, interval_seconds=3, *, roi=None, polygon=None, allow_missing=False):
+def rebuild_extraction(recording_id, interval_seconds=3, *, roi=None, polygon=None, allow_missing=False, progress=None):
     ident = canonical_id(recording_id)
     folder = extraction_folder(ident)
     if (folder / 'labels').exists():
@@ -112,10 +126,11 @@ def rebuild_extraction(recording_id, interval_seconds=3, *, roi=None, polygon=No
     if folder.exists():
         import shutil
         shutil.rmtree(folder)
-    return _extract(context)
+    return _extract(context, progress)
 
 
-def _extract(context):
+def _extract(context, progress=None):
+    """progress(odczytane_klatki, wszystkie_klatki, zapisane_zdjęcia)."""
     import cv2
     ident, records, recording = context['ident'], context['records'], context['recording']
     source, signature, actual = context['source'], context['signature'], context['actual']
@@ -137,6 +152,8 @@ def _extract(context):
                 or plan['recording_snapshot'] != snapshot):
             raise ValueError('Zmieniono parametry, źródło lub metadane istniejącej ekstrakcji. Zachowaj jej snapshot; nie nadpisuj plików.')
         if plan['complete']:
+            if progress:
+                progress(actual['total_frame_count'], actual['total_frame_count'], len(plan['frames']))
             return {'recording_id': ident, 'frames': len(plan['frames']), 'already_complete': True}
     else:
         if any(folder.iterdir()):
@@ -152,13 +169,19 @@ def _extract(context):
                 'created_at': datetime.now(timezone.utc).isoformat(), 'complete': False, 'frames': []}
         atomic_write(plan_path, _json_text(plan))
     cap = cv2.VideoCapture(str(source))
+    last_progress = time.monotonic()
     try:
         if not cap.isOpened():
             raise ValueError('Nie można otworzyć filmu')
         tick, target = 0, 0
+        if progress:
+            progress(0, actual['total_frame_count'], len(plan['frames']))
         for index in range(actual['total_frame_count']):
             if not cap.grab():
                 raise ValueError(f'Przerwana ekstrakcja: błąd odczytu klatki {index}')
+            if progress and time.monotonic() - last_progress >= 0.25:
+                progress(index + 1, actual['total_frame_count'], len(plan['frames']))
+                last_progress = time.monotonic()
             if index != target:
                 continue
             frame_id = f'{ident}_F{index:08d}'
@@ -195,11 +218,15 @@ def _extract(context):
             target = max(index + 1, round(tick * interval_seconds * actual['frame_rate']))
     finally:
         cap.release()
-    if source_signature(source) != signature:
+    if source_signature(source) != context['read_signature']:
         raise ValueError('Źródło zmieniło się podczas ekstrakcji')
     plan['complete'] = True
     atomic_write(plan_path, _json_text(plan))
+    if progress:
+        print('\nSprawdzanie zapisanych zdjęć i metadanych…', flush=True)
     verify_extraction(ident)
+    if progress:
+        progress(actual['total_frame_count'], actual['total_frame_count'], len(plan['frames']))
     return {'recording_id': ident, 'frames': len(plan['frames']), 'already_complete': False}
 
 def get_frame_metadata(frame_id):

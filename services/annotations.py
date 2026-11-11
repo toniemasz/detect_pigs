@@ -13,7 +13,7 @@ from configs import settings
 from .frames import verify_extraction
 from .exports import export_manifests
 from .errors import BatchOperationError
-from .io import digest, write_new
+from .io import atomic_write, digest, write_new
 from .recordings import read_registry
 
 # Tolerancja drobnych różnic na krawędzi w eksporcie; bez przycinania ramek.
@@ -25,6 +25,14 @@ class Annotation:
     source: str
     content: str = ''
     error: str | None = None
+
+
+@dataclass(frozen=True)
+class LocalReview:
+    image: Path
+    image_sha256: str
+    replace_sha256: str | None = None  # Wersja TXT, na której zastąpienie wyraził zgodę użytkownik.
+    negative_confirmed: bool = False
 
 
 def class_mapping(data):
@@ -165,13 +173,12 @@ def match_frame(name, records, manifests, verified):
     if path.stem not in verified[ident]:
         raise ValueError('Klatka nie istnieje w bieżącej ekstrakcji.')
     image, row = verified[ident][path.stem]
-    exported = manifests.get(image.name, [])
-    if not any(previous == row for previous in exported):
+    if row not in manifests.get(image.name, []):
         raise ValueError('Brak zgodnego lokalnego manifestu eksportu (lub zmieniona ekstrakcja).')
     return ident, image
 
 
-def import_annotations(source, *, confirmed=False):
+def import_annotations(source, *, confirmed=False, local_review=None):
     """confirmed=True oznacza świadome potwierdzenie ręcznej weryfikacji eksportu."""
     if confirmed is not True:
         raise ValueError('Import wymaga potwierdzenia ręcznej weryfikacji anotacji (confirmed=True).')
@@ -181,11 +188,26 @@ def import_annotations(source, *, confirmed=False):
     source_hash = digest(source)
     items = list((parse_ndjson if source.suffix.lower() == '.ndjson' else parse_zip)(source))
     records = read_registry()
-    manifests = defaultdict(list)
-    for _, manifest in export_manifests():
-        for name, row in manifest['frames'].items():
-            manifests[name].append(row)
     verified, groups = {}, defaultdict(list)
+    if local_review is None:
+        manifests = defaultdict(list)
+        for _, manifest in export_manifests():
+            for name, row in manifest['frames'].items():
+                manifests[name].append(row)
+    else:
+        # Dla lokalnego oryginału potwierdzeniem tożsamości jest bieżąca ekstrakcja i SHA zdjęcia z edytora.
+        image = local_review.image
+        if len(items) != 1 or items[0].source != image.name:
+            raise ValueError('Zapis z edytora musi dotyczyć dokładnie jednego wybranego zdjęcia.')
+        ident = image.parent.name
+        if ident not in records:
+            raise ValueError(f'Brak nagrania {ident} w recordings.json.')
+        _, rows = verify_extraction(ident, verify_images=False)
+        verified[ident] = {row['frame_id']: (path, row) for path, _, row in rows}
+        entry = verified[ident].get(image.stem)
+        if (not entry or entry[0] != image or entry[1]['image_sha256'] != local_review.image_sha256
+                or digest(image) != local_review.image_sha256):
+            raise ValueError(f'{image.name}: zdjęcie zmieniło się od rozpoczęcia weryfikacji.')
     report = {'source': str(source), 'source_sha256': source_hash,
               'confirmed_reviewed': True, 'recordings': {}, 'details': [], 'approvals': []}
 
@@ -194,16 +216,17 @@ def import_annotations(source, *, confirmed=False):
                                   'recording_id': ident, 'reason': reason, **counts})
 
     for item in items:
-        try:
-            ident, image = match_frame(item.source, records, manifests, verified)
-        except (ValueError, OSError, KeyError) as exc:
-            detail('unmatched', item, str(exc))
-            continue
+        if local_review is None:
+            try:
+                ident, image = match_frame(item.source, records, manifests, verified)
+            except (ValueError, OSError, KeyError) as exc:
+                detail('unmatched', item, str(exc))
+                continue
         stats = report['recordings'].setdefault(ident, Counter())
         if item.error:
             stats['invalid'] += 1
             detail('invalid', item, item.error, ident)
-        elif not item.content:
+        elif not item.content and not (local_review and local_review.negative_confirmed):
             stats['unannotated'] += 1
         else:
             groups[(ident, image)].append(item)
@@ -226,7 +249,16 @@ def import_annotations(source, *, confirmed=False):
         versions = {item.content for item in incoming}
         for item in incoming:
             count = len(item.content.splitlines())
-            if len(versions) > 1 or (existing is not None and existing != item.content):
+            if (local_review and local_review.replace_sha256 and existing != item.content
+                    and label.is_file() and digest(label) == local_review.replace_sha256):
+                atomic_write(label, item.content)
+                stats['replaced'] += 1
+                detail('replaced', item, 'Zastąpiono po potwierdzeniu w edytorze.', ident,
+                       previous_sha256=local_review.replace_sha256, existing_boxes=old_count,
+                       imported_boxes=count)
+                existing = item.content
+            elif (len(versions) > 1 or (existing is not None and existing != item.content)
+                  or (local_review and local_review.replace_sha256 and existing is None)):
                 stats['conflicts'] += 1
                 detail('conflict', item, 'Różne anotacje tej samej klatki.', ident,
                        existing_boxes=old_count, imported_boxes=count)
@@ -239,9 +271,16 @@ def import_annotations(source, *, confirmed=False):
                 existing, old_count = item.content, count
                 stats['added'] += 1
             if len(versions) == 1 and existing == item.content:
+                row = verified[ident][image.stem][1]
+                if local_review and (row.get('reviewed_negative') is True) != (not item.content):
+                    if item.content:
+                        row.pop('reviewed_negative', None)
+                    else:
+                        row['reviewed_negative'] = True
+                    atomic_write(image.with_suffix('.json'), json.dumps(row, ensure_ascii=False, indent=2) + '\n')
                 report['approvals'].append({
                     'frame_id': image.stem,
-                    'image_sha256': verified[ident][image.stem][1]['image_sha256'],
+                    'image_sha256': row['image_sha256'],
                     'label_sha256': hashlib.sha256(item.content.encode('utf-8')).hexdigest(),
                 })
 

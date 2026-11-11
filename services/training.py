@@ -37,12 +37,16 @@ def load_resume_model(run, data):
     if not last.is_file():
         raise FileNotFoundError(last)
     model = YOLO(str(last))
+    verify_resume_checkpoint(model, run, data)
+    return model
+
+
+def verify_resume_checkpoint(model, run, data):
     if model.ckpt.get('optimizer') is None or model.ckpt.get('epoch', -1) < 0:
         raise ValueError('Checkpoint nie zawiera stanu umożliwiającego wznowienie.')
     args = model.ckpt['train_args']
     if Path(args['save_dir']).resolve() != run.resolve() or Path(args['data']).resolve() != data.resolve():
         raise ValueError('Checkpoint pochodzi z innego eksperymentu lub zbioru.')
-    return model
 
 
 def last_metrics(run):
@@ -53,7 +57,8 @@ def last_metrics(run):
     return rows[-1]
 
 
-def evaluate(run, part, device=None):
+def validate_checkpoint(run, part, *, device=None, plots=False, **options):
+    """Oceń best.pt na zapisanym podziale i zwróć wynik Ultralytics oraz katalog oceny."""
     from ultralytics import YOLO
 
     data = verify_dataset(run)
@@ -62,9 +67,16 @@ def evaluate(run, part, device=None):
     best = run / 'weights/best.pt'
     if not best.is_file():
         raise FileNotFoundError(best)
-    output = Path(mkdtemp(prefix=f'{part}_', dir=run))
+    output = run / f'ocena_{part}'
+    if options.get('save_txt'):  # YOLO dopisuje detekcje do istniejących plików etykiet.
+        output = Path(mkdtemp(prefix=f'{part}_', dir=run))
     metrics = YOLO(str(best)).val(data=str(data), split=part, device=device,
-                                  project=str(run), name=output.name, exist_ok=True, plots=False)
+                                  project=str(run), name=output.name, exist_ok=True, plots=plots, **options)
     values = {key: float(metrics.results_dict[key]) for key in metrics.keys}
     atomic_write(output / 'metrics.yaml', yaml.safe_dump({'checkpoint': best.name, 'metrics': values}))
-    return values
+    return metrics, output
+
+
+def evaluate(run, part, device=None):
+    metrics, _ = validate_checkpoint(run, part, device=device)
+    return {key: float(metrics.results_dict[key]) for key in metrics.keys}

@@ -24,27 +24,68 @@ Alternatywa: `python -m streamlit run pipelines/01_metadata.py`.
 
 ## 2. Wrzuć filmy i uzupełnij braki
 
-1. Skopiuj oryginalne nagrania do `data/videos/`. Obsługiwane rozszerzenia: MP4, MOV, AVI, MKV, M4V, WEBM; odczyt zależy od kodeka dostępnego w OpenCV.
-2. Otwórz interfejs. Przy starcie wykryje nowe filmy; po dodaniu następnych kliknij **Wczytaj nowe nagrania / odśwież**.
+1. Przy połączeniu przez rclone dodaj oryginalne nagrania do folderu `wideo_rozpoznawanie_swin` w OneDrive (przez stronę lub aplikację OneDrive). `data/videos/` jest wtedy tylko do odczytu. W trybie lokalnym skopiuj filmy do `data/videos/`. Obsługiwane rozszerzenia: MP4, MOV, AVI, MKV, M4V, WEBM; odczyt zależy od kodeka dostępnego w OpenCV.
+2. Otwórz interfejs i kliknij **Wczytaj nowe nagrania / odśwież**. Powtórz po dodaniu kolejnych filmów.
 3. Program nadaje stabilne ID `rec_0001` itd. i odczytuje nagłówki techniczne. Nie zgaduje daty, lokalizacji, kamery ani liczby świń z nazwy pliku.
-4. Widok **Tylko nagrania z brakami** pokazuje, co trzeba uzupełnić. Wybierz nagranie, wpisz znane metadane i kliknij **Zapisz metadane z backupem**.
+4. Grupy **Do uzupełnienia**, **Uzupełnione** i **Wszystkie** pokazują liczniki, zapisane pola oraz braki. Wybierz nagranie, wpisz znane metadane i kliknij **Zapisz metadane z backupem**. Po uzupełnieniu wymaganych pól nagranie przechodzi do grupy **Uzupełnione**.
 5. Puste pole to `null`; liczba `0` oznacza potwierdzone zero świń. Pole opisu jest opcjonalne. Wymagane pola ustawiono w `configs/settings.py`.
 
 Rejestr to `data/metadata/recordings.json`. Zapis zachowuje poprzednią wersję w `data/backups/`. Nie zmieniaj jednocześnie rejestru w innym procesie. Nie przenoś i nie zastępuj zarejestrowanych filmów; brak źródła zostanie zgłoszony.
 
 Wykrywanie nowych filmów nie oblicza pełnych SHA256 wielogigabajtowych źródeł; zachowuje ich parametry oraz rozmiar/czas modyfikacji. Sumy kontrolne JPG są obliczane podczas ekstrakcji.
 
+### OneDrive przez rclone — bez lokalnej kopii filmu
+
+Skrypt `pipelines/00_connect_onedrive.py` montuje wyłącznie folder źródeł przez `rclone nfsmount` z `--read-only --vfs-cache-mode off`. Film jest odczytywany przez sieć do buforów pamięci, bez pliku cache na dysku. Metadane, JPG, adnotacje i wyniki pozostają lokalnie. Do dostępu potrzebny jest Internet; pełna ekstrakcja odczytuje cały film i może przesłać większość jego zawartości. Źródła otwierają również odczyt nagłówków w etapie 01, selektor ROI oraz notebooki predykcji i śledzenia.
+
+W tym środowisku oficjalny rclone 1.76.0 dla Apple Silicon znajduje się w `.tools/rclone`. Ten katalog nie jest wersjonowany. Na innym komputerze zainstaluj [oficjalny rclone dla macOS](https://rclone.org/install/#macos-installation) obsługujący `nfsmount`, umieszczając plik wykonywalny w `.tools/rclone` lub w PATH. [Opis montowania](https://rclone.org/commands/rclone_nfsmount/).
+
+Pierwsze uruchomienie, w terminalu PyCharm w katalogu projektu:
+
+```sh
+python pipelines/00_connect_onedrive.py configure
+```
+
+W kreatorze wybierz nowe połączenie (`n`), nazwij je **onedrive_pigs**, a w polu `Storage` wpisz dokładnie **onedrive** (Microsoft OneDrive). **opendrive** to inna usługa. Pola identyfikatora i sekretu własnej aplikacji pozostaw domyślne. Zaloguj się w przeglądarce na konto uczelniane, wybierz właściwy OneDrive zawierający folder `wideo_rozpoznawanie_swin`, zatwierdź konfigurację i zakończ kreator (`q`). Skrypt prosi o uprawnienia odczytu. Dane logowania trafiają wyłącznie do ignorowanego przez Git `data/cloud_access/rclone.conf`, w katalogu dostępnym dla właściciela. Przed montowaniem sprawdzane są nazwa i typ połączenia; niezgodność nie zmienia dotychczasowej ścieżki filmów.
+
+Następnie uruchom przez Run lub w terminalu:
+
+```sh
+python pipelines/00_connect_onedrive.py
+```
+
+Skrypt sprawdza dostępność i rozmiary zarejestrowanych źródeł, po czym atomowo przełącza dowiązanie `data/videos` na `data/cloud_videos`. Nie otwiera treści filmów podczas podłączania. Brak lub niezgodny rozmiar źródła zatrzyma przełączenie; skrypt nie czeka na synchronizację wszystkich plików. Poprzedni cel dowiązania zachowuje w `data/cloud_access/previous_video_link.txt`. Nie zmienia ID, rejestru ani historycznych JSON-ów. Po restarcie komputera uruchom połączenie ponownie. Błąd montowania jest opisany w `data/cloud_access/mount.log`.
+
+Odłączenie po zakończeniu pracy:
+
+```sh
+python pipelines/00_connect_onedrive.py disconnect
+```
+
+Nie ma automatycznego powrotu do aplikacji OneDrive po odłączeniu rclone: odczyt źródeł zgłosi brak połączenia. Lokalne metadane i klatki pozostają dostępne. Przed pierwszym poprawnym podłączeniem rclone dotychczasowe dowiązanie nadal korzysta z aplikacji OneDrive, która może pobierać film na dysk. Wcześniejsze kopie pobrane przez tę aplikację nie są usuwane przez rclone; aby zwolnić ich miejsce, użyj **Zwolnij miejsce** w oryginalnym folderze OneDrive w Finderze. Nie usuwaj filmów — usunięcie w folderze synchronizowanym usuwa je również z chmury.
+
+Powiązanie to `recording_id → filepath → źródło`; klatki dodatkowo zawierają ID nagrania i historyczną kopię jego metadanych. Przy zmianie fizycznej lokalizacji zachowujemy `data/videos` i nazwy plików. Montowanie toleruje różnicę `.mp4`/`.MP4`. Jeśli czas modyfikacji różni się od zapisanego, ekstrakcja dopuszcza źródło wyłącznie po sprawdzeniu zgodnego rozmiaru i zapisanej sumy SHA-256. Odczyt do obliczenia sumy jest strumieniowy, bez zapisu filmu, ale może potrwać. Brak sumy lub różna zawartość zatrzymuje operację. Historycznych snapshotów ani sygnatur nie przepisujemy.
+
+Ręczne sprawdzenie po zalogowaniu (bez uruchamiania treningu/predykcji):
+
+1. Podłącz źródła, otwórz etap 01 i dwukrotnie odśwież listę. Istniejące nagrania powinny zachować ID i metadane, bez duplikatów.
+2. Dodaj nowy film w OneDrive, odśwież etap 01 i uzupełnij metadane. Sprawdź przejście do grupy **Uzupełnione** oraz ponowne odświeżenie bez nowego ID dla tego samego pliku.
+3. W etapie 02 ustaw ID tego nowego nagrania bez istniejących klatek. Sprawdź licznik filmów, klatek, zapisanych JPG i pasek postępu. Wyniki powinny trafić do `data/frames/<ID>/`.
+4. Odłącz źródła. Metadane oraz wcześniej zapisane zdjęcia powinny być dostępne lokalnie; próba otwarcia źródła powinna wymagać ponownego połączenia. Rclone nie tworzy dyskowego cache filmu.
+
 ## 3. Podziel nagranie na klatki
 
 Po zapisaniu metadanych uruchom drugi skrypt:
 
 ```sh
-python pipelines/02_extract_frames.py --recording rec_0001 --interval-seconds 3
+python pipelines/02_extract_frames.py
 ```
 
-`rec_0001` zastąp ID wybranego nagrania. W PyCharm otwórz `pipelines/02_extract_frames.py`, ustaw w konfiguracji Run pole **Parameters** na `--recording rec_0001 --interval-seconds 3`, a następnie kliknij Run.
+W `pipelines/02_extract_frames.py` ustaw `RECORDING_IDS` na ID wybranych nagrań oraz `INTERVAL_SECONDS` na odstęp między klatkami, a następnie kliknij Run w PyCharm.
 
-Domyślnie zapisywany jest cały kadr, a brak wymaganych metadanych zatrzymuje ekstrakcję. `--allow-missing` jawnie dopuszcza zachowanie braków jako `null`; `--use-saved-roi` włącza stare zapisane ROI/maskę. Skrypt nie otwiera nowego selektora obszaru.
+W oknie wyboru ROI zaznacz prostokąt, wielokąt lub cały kadr. Brak wymaganych metadanych zatrzymuje ekstrakcję. Istniejący folder klatek wymaga jawnego wznowienia przez `frames.resume_extraction()`; przykłady są na końcu skryptu.
+
+Konsola pokazuje numer filmu w kolejce i liczbę pozostałych filmów. Podczas ekstrakcji pasek przedstawia odczytane klatki źródła, ich łączną liczbę, liczbę pozostałych klatek oraz zapisane JPG. JPG jest mniej niż klatek źródła, ponieważ są wybierane według `INTERVAL_SECONDS`. Osobne komunikaty opisują otwieranie źródła, ewentualną weryfikację SHA-256 i sprawdzanie zapisanych zdjęć.
 
 Powstaje osobny folder:
 
@@ -61,7 +102,7 @@ Numery w przykładzie są ilustracją; rzeczywiste wynikają z FPS i wybranego i
 
 **Każdy JSON klatki zawiera:** stabilne ID klatki i nagrania, nazwę JPG, indeks klatki liczony od zera, czas, wymiary, SHA256 JPG, ustawienia ekstrakcji oraz kopię metadanych nagrania, w tym liczbę świń. `pig_count` jest liczbą podaną dla nagrania, a nie liczbą obiektów widocznych na zdjęciu; `visible_pig_count` pozostaje `null` do osobnego ustalenia. Czas jest wyliczany jako numer klatki / nominalny FPS, więc przy filmach ze zmiennym FPS jest przybliżony.
 
-`extraction.json` jest dziennikiem postępu. Przerwane wykonanie można ponowić z takimi samymi ustawieniami. Zmienione metadane, źródło lub parametry nie nadpiszą poprzednich wyników. Zakończona ekstrakcja jest sprawdzana i używana ponownie.
+`extraction.json` jest dziennikiem postępu. Przerwane wykonanie można wznowić przez `frames.resume_extraction()` z zapisanymi ustawieniami. Zmienione metadane, źródło lub parametry nie nadpiszą poprzednich wyników. Wznowienie zakończonej ekstrakcji sprawdza istniejące wyniki.
 
 **Metadane klatek są snapshotem z chwili ekstrakcji.** Późniejsza zmiana liczby świń w rejestrze nie przepisuje starych JSON-ów. Jeżeli po ekstrakcji wykryjesz błąd metadanych, zachowaj istniejącą wersję; jawna korekta/wersjonowanie takich snapshotów wymaga osobnego kroku, którego obecnie nie ma. Dlatego uzupełniaj dane przed ekstrakcją.
 

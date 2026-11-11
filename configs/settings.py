@@ -2,6 +2,7 @@
 from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 DATA = ROOT / 'data'
+CLOUD_VIDEOS = DATA / 'cloud_videos'
 CLASS_NAME = 'pig'
 # Opis jest opcjonalny. Zero świń jest poprawną znaną wartością.
 REQUIRED_RECORDING_FIELDS = ('recording_date', 'farm', 'building', 'pen',
