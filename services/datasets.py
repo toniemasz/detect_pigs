@@ -11,6 +11,7 @@ import yaml
 from configs import settings
 from .annotations import parse_ndjson, parse_zip, txt_content
 from .exports import export_manifests
+from .feeder import export_feeder_labels
 from .frames import extraction_folder, read_extraction, verify_extraction
 from .io import digest
 from .recordings import file_identity, read_registry
@@ -149,9 +150,9 @@ def leakage_warnings(split, records):
     return warnings
 
 
-def dataset_config(folder, split):
+def dataset_config(folder, split, class_name=settings.CLASS_NAME):
     return {'path': str(folder), **{part: f'{part}.txt' for part in split if split[part]},
-            'names': {0: settings.CLASS_NAME}}
+            'names': {0: class_name}}
 
 
 def sample_digest(rows):
@@ -161,11 +162,11 @@ def sample_digest(rows):
     return checksum.hexdigest()
 
 
-def prepare_dataset(name, split=None):
+def prepare_dataset(name, split=None, *, feeder=False):
     """Zapisz nowy eksperyment dopiero po sprawdzeniu wszystkich wybranych nagrań."""
     if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]*', name):
         raise ValueError('Nazwa eksperymentu może zawierać litery, cyfry, myślniki i podkreślenia.')
-    root = TRAINING_DIR
+    root = settings.ROOT / 'results/feeder_detection/training' if feeder else TRAINING_DIR
     run = root / name
     if run.exists():
         raise FileExistsError(f'{run}: wybierz nową nazwę albo użyj istniejącego eksperymentu.')
@@ -197,19 +198,25 @@ def prepare_dataset(name, split=None):
             rows = []
             for ident in ids:
                 samples = recording_samples(ident, approvals)
+                if feeder:
+                    samples = export_feeder_labels(samples, extraction_folder(ident), labels)
                 if not samples:
                     raise ValueError(f'{ident}: brak zatwierdzonych klatek.')
                 for image, label, image_hash, label_hash in samples:
                     if seen.setdefault(image_hash, part) != part:
                         raise ValueError(f'Identyczne zdjęcie w różnych zbiorach: {image.name}')
                     (images / image.name).symlink_to(image)
-                    (labels / label.name).symlink_to(label)
+                    if not feeder:
+                        (labels / label.name).symlink_to(label)
                     rows.append((f'./images/{part}/{image.name}', image_hash, label_hash))
             (stage / f'{part}.txt').write_text(''.join(path + '\n' for path, _, _ in rows), encoding='utf-8')
             hashes[part] = sample_digest(rows)
-        config = dataset_config(run / 'dataset', split)
+        class_name = 'feeder' if feeder else settings.CLASS_NAME
+        config = dataset_config(run / 'dataset', split, class_name)
         (stage / 'dataset.yaml').write_text(yaml.safe_dump(config, sort_keys=False), encoding='utf-8')
         snapshot = {'recordings': split, 'samples_sha256': hashes}
+        if feeder:
+            snapshot['class_name'] = class_name
         (stage / 'experiment.yaml').write_text(yaml.safe_dump(snapshot, sort_keys=False), encoding='utf-8')
         run.mkdir()  # rezerwuje nazwę również przy równoczesnym przygotowaniu
         stage.rename(run / 'dataset')
@@ -225,7 +232,7 @@ def verify_dataset(run):
     snapshot = yaml.safe_load((folder / 'experiment.yaml').read_text(encoding='utf-8'))
     split = validate_split(snapshot['recordings'], read_registry())
     path = folder / 'dataset.yaml'
-    if yaml.safe_load(path.read_text(encoding='utf-8')) != dataset_config(folder, split):
+    if yaml.safe_load(path.read_text(encoding='utf-8')) != dataset_config(folder, split, snapshot.get('class_name', settings.CLASS_NAME)):
         raise ValueError(f'Zmieniono konfigurację zbioru: {path}')
     for part, ids in split.items():
         if not ids:

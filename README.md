@@ -70,7 +70,7 @@ Ręczne sprawdzenie po zalogowaniu (bez uruchamiania treningu/predykcji):
 
 1. Podłącz źródła, otwórz etap 01 i dwukrotnie odśwież listę. Istniejące nagrania powinny zachować ID i metadane, bez duplikatów.
 2. Dodaj nowy film w OneDrive, odśwież etap 01 i uzupełnij metadane. Sprawdź przejście do grupy **Uzupełnione** oraz ponowne odświeżenie bez nowego ID dla tego samego pliku.
-3. W etapie 02 ustaw ID tego nowego nagrania bez istniejących klatek. Sprawdź licznik filmów, klatek, zapisanych JPG i pasek postępu. Wyniki powinny trafić do `data/frames/<ID>/`.
+3. W etapie 02 wybierz nowe nagranie bez istniejących klatek i ustaw interwał. Kliknij **Przetwórz**. Po pobraniu filmu wybierz ROI. Wyniki trafią do `data/frames/<ID>/`.
 4. Odłącz źródła. Metadane oraz wcześniej zapisane zdjęcia powinny być dostępne lokalnie; próba otwarcia źródła powinna wymagać ponownego połączenia. Rclone nie tworzy dyskowego cache filmu.
 
 ## 3. Podziel nagranie na klatki
@@ -81,11 +81,19 @@ Po zapisaniu metadanych uruchom drugi skrypt:
 python pipelines/02_extract_frames.py
 ```
 
-W `pipelines/02_extract_frames.py` ustaw `RECORDING_IDS` na ID wybranych nagrań oraz `INTERVAL_SECONDS` na odstęp między klatkami, a następnie kliknij Run w PyCharm.
+Skrypt otwiera interfejs Streamlit. W karcie **Nowa ekstrakcja** wybierz jedno lub kilka nagrań, ustaw odstęp między zdjęciami w sekundach i kliknij **Przetwórz**. Lista pokazuje statusy wszystkich nagrań, ale wybierać można tylko nagrania z kompletnymi wymaganymi metadanymi, bez wcześniejszej ekstrakcji. **Odśwież listę** wczytuje aktualny stan po zmianach w etapie 01.
 
-W oknie wyboru ROI zaznacz prostokąt, wielokąt lub cały kadr. Brak wymaganych metadanych zatrzymuje ekstrakcję. Istniejący folder klatek wymaga jawnego wznowienia przez `frames.resume_extraction()`; przykłady są na końcu skryptu.
+Program najpierw pobiera cały film do pliku tymczasowego i sprawdza jego rozmiar oraz zapisaną sumę SHA-256, jeśli jest dostępna. Dopiero potem otwiera dotychczasowe okno wyboru ROI: prostokąt, wielokąt lub cały kadr. Potrzebne jest wolne miejsce na kopię jednego filmu; kopia jest usuwana po przetworzeniu, także w razie błędu. Dotyczy to zarówno aplikacji OneDrive, jak i źródeł montowanych przez rclone — etap 02 tworzy własną tymczasową kopię niezależnie od cache rclone.
 
-Konsola pokazuje numer filmu w kolejce i liczbę pozostałych filmów. Podczas ekstrakcji pasek przedstawia odczytane klatki źródła, ich łączną liczbę, liczbę pozostałych klatek oraz zapisane JPG. JPG jest mniej niż klatek źródła, ponieważ są wybierane według `INTERVAL_SECONDS`. Osobne komunikaty opisują otwieranie źródła, ewentualną weryfikację SHA-256 i sprawdzanie zapisanych zdjęć.
+Nagrania są obsługiwane pojedynczo, w kolejności wyboru: pobranie pierwszego filmu → ROI → ekstrakcja → dopiero pobranie następnego. Przy chwilowym błędzie dostępności pliku program ponawia odczyt tego samego nagrania co 2 sekundy i pokazuje komunikat oczekiwania. Po 30 minutach bez nowych danych albo przy innym błędzie zatrzymuje kolejkę; pozostałe nagrania mają status **Nie rozpoczęto**, bez wywoływania ich pobierania.
+
+Osobne paski pokazują kolejkę nagrań, pobieranie oraz ekstrakcję. Pobieranie pokazuje procent odczytanych bajtów, MB / rozmiar filmu, czas i średnią szybkość odczytu. Interfejs odświeża się również podczas blokującego oczekiwania na chmurę. Jeśli OneDrive nie udostępnia bajtów przed ukończeniem własnego pobierania, program pokazuje czas oczekiwania zamiast zgadywanego procentu transferu OneDrive. Po pobraniu pasek pozostaje na 100%, a postęp ekstrakcji pojawia się osobno.
+
+Lista nagrań, odświeżenie listy oraz podgląd zdjęć czytają wyłącznie lokalny rejestr, klatki i oznaczenia. Nie sprawdzają dostępności filmów ani nie otwierają nagrań z ekstrakcją lub oznaczeniami. Uruchomienie przez `python pipelines/02_extract_frames.py` wyłącza również obserwowanie plików przez Streamlit. Przy ręcznym uruchamianiu użyj `python -m streamlit run pipelines/02_extract_frames.py --server.fileWatcherType none`.
+
+Błąd jest widoczny w interfejsie i w podsumowaniu. Istniejące, również przerwane ekstrakcje są zablokowane przed ponownym uruchomieniem w interfejsie. Jawne wznowienie pozostaje dostępne przez `frames.resume_extraction()`.
+
+Karta **Zdjęcia i oznaczenia** pozwala wybrać nagranie z ekstrakcją, zobaczyć liczbę zdjęć, filtrować je według statusu i podejrzeć wybraną klatkę. Status dotyczy lokalnych oznaczeń świń: prawidłowe, niepuste etykiety oznaczają zdjęcie oznaczone; pusta etykieta jest oznaczeniem tylko z potwierdzonym brakiem świń (`reviewed_negative`). Pozostałe zdjęcia trafiają do grupy **Do oznaczenia**, a błędy danych są pokazane osobno. Samo oznaczanie pozostaje w dotychczasowym etapie 04. Podgląd nie zmienia klatek, metadanych ani etykiet.
 
 Powstaje osobny folder:
 
@@ -106,70 +114,65 @@ Numery w przykładzie są ilustracją; rzeczywiste wynikają z FPS i wybranego i
 
 **Metadane klatek są snapshotem z chwili ekstrakcji.** Późniejsza zmiana liczby świń w rejestrze nie przepisuje starych JSON-ów. Jeżeli po ekstrakcji wykryjesz błąd metadanych, zachowaj istniejącą wersję; jawna korekta/wersjonowanie takich snapshotów wymaga osobnego kroku, którego obecnie nie ma. Dlatego uzupełniaj dane przed ekstrakcją.
 
-## 4. Utwórz paczkę do oznaczania
+## 4. Eksportuj nieoznaczone zdjęcia
 
-Uruchom trzeci skrypt dla wybranych ukończonych nagrań:
+Uruchom `python pipelines/02_extract_frames.py` lub `python pipelines/03_export_ultralytics.py`. Oba otwierają ten sam interfejs z kartą **Eksport do Ultralytics**.
 
-```sh
-python pipelines/03_export_ultralytics.py --name kojce_v1 --recordings rec_0001 rec_0002
-```
+1. Wybierz nagrania albo zaznacz **Wybierz wszystkie nagrania z nieoznaczonymi zdjęciami**. Lista pokazuje liczbę zdjęć do oznaczenia dla ukończonych ekstrakcji.
+2. Opcjonalnie wpisz nową nazwę paczki i kliknij **Eksportuj nieoznaczone zdjęcia**.
+3. Kliknij **Pobierz ZIP do Ultralytics** i wgraj tę paczkę na platformę.
 
-W PyCharm otwórz `pipelines/03_export_ultralytics.py` i ustaw **Parameters** na `--name kojce_v1 --recordings rec_0001 rec_0002`. Użyj własnych ID i nowej nazwy paczki.
+Eksport obejmuje wyłącznie zdjęcia bez oznaczeń świń. Pomija zdjęcia z poprawnymi, niepustymi etykietami oraz z potwierdzonym brakiem świń. Pusta etykieta bez takiego potwierdzenia oznacza zdjęcie do oznaczenia. Błędne etykiety blokują eksport danego nagrania i wymagają poprawienia. Ponowny eksport nadal nieoznaczonych zdjęć jest możliwy — utworzenie paczki nie oznacza, że zdjęcia zostały już opisane.
 
 ```text
-data/exports/kojce_v1/
-├── images.zip        # wysyłasz na platformę — tylko JPG
-├── manifest.json     # zachowujesz lokalnie — wszystkie powiązania
-└── metadata/         # zachowujesz lokalnie — JSON-y klatek i ekstrakcji
+data/exports/<nazwa>/
+├── images.zip        # wysyłasz na platformę — tylko wybrane JPG
+├── manifest.json     # zachowujesz lokalnie do importu
+└── metadata/         # metadane wybranych klatek i dzienniki ekstrakcji
 ```
 
-Program sprawdza kompletność i SHA256 zdjęć przed spakowaniem. Nie tworzy pustych etykiet YOLO, ponieważ zdjęcia nie są jeszcze oznaczone. Nie nadpisuje paczki o istniejącej nazwie. Manifest wymienia także grupy klatek o identycznej zawartości — deduplikacja na platformie może wymagać późniejszego ręcznego rozstrzygnięcia ich powiązań.
+Program sprawdza kompletność i SHA256 lokalnych zdjęć. Nie nadpisuje istniejących paczek i nie pobiera źródłowych nagrań. Zachowaj cały folder paczki, razem z manifestem i metadanymi.
 
-Zrób kopię całego folderu paczki na innym dysku, razem z oryginalnymi nagraniami i rejestrem. `data/` jest ignorowany przez Git.
+## 5. Oznacz zdjęcia na Ultralytics
 
-## 5. Ręcznie wyślij do Ultralytics
+Utwórz dataset detekcji z klasą `0: pig`, wgraj ZIP ze zdjęciami i wykonaj oznaczenia. Zachowaj nazwy zdjęć `rec_…_F….jpg` — są kluczem powiązania z lokalnymi klatkami. Po sprawdzeniu ramek pobierz eksport **NDJSON**. Platforma opisuje ten format w [dokumentacji eksportu datasetów](https://docs.ultralytics.com/platform/data/datasets).
 
-1. Otwórz Ultralytics Platform; przejdź do **Annotate → New Dataset**.
-2. Wybierz zadanie detekcji i utwórz dataset z klasą `pig`, zgodnie z interfejsem platformy.
-3. Wyślij przygotowany `images.zip` jako nieoznaczone zdjęcia. Nie wysyłaj lokalnego `manifest.json` jako anotacji.
-4. Sprawdź po przetworzeniu liczbę zdjęć i dostępność ich oryginalnych nazw. Nie zmieniaj nazw zdjęć ręcznie.
-5. Oznaczaj zdjęcia w narzędziu Ultralytics. Ten etap wykonujesz samodzielnie.
+Nie traktuj podziału train/val nadanego na platformie jako zatwierdzonego podziału eksperymentu. Oryginalne JPG, metadane i manifest pozostają lokalnie.
 
-Platforma obsługuje surowe zdjęcia/archiwa i może normalizować obrazy oraz automatycznie zmieniać przydziały train/val. Nie traktuj przydziałów utworzonych przy uploadzie jako zatwierdzonego eksperymentalnego podziału nagrań. Szczegóły: [oficjalna dokumentacja datasetów](https://docs.ultralytics.com/platform/data/datasets).
+## 6. Importuj oznaczenia do lokalnych etykiet
 
-**Na tym kończy się obecne wdrożenie.** Automatyczny import oznaczonego eksportu i trening nie są częścią tego etapu.
+W tym samym interfejsie otwórz kartę **Import oznaczeń**. Możesz też uruchomić `python pipelines/04_import_ultralytics.py`, który otwiera wspólny interfejs.
 
-## 6. Jak później zachować metadane przy eksporcie
+1. Przeciągnij plik `.ndjson` z Ultralytics Platform albo `.zip` w formacie YOLO z folderem `labels` oraz `data.yaml` / `classes.txt` określającym klasę `0: pig`.
+2. Potwierdź, że ramki zostały ręcznie sprawdzone, i kliknij **Importuj oznaczenia**.
+3. Sprawdź podsumowanie dodanych oznaczeń, duplikatów, konfliktów i zdjęć bez anotacji. Karta podglądu oraz lista zdjęć do eksportu odświeżają się po imporcie.
 
-- Zostaw lokalnie wszystkie JPG/JSON, `manifest.json` i `metadata/`. Nie zakładaj, że platforma przechowa i zwróci własne pliki JSON.
-- Nazwa `rec_0001_F00000072.jpg` jest podstawowym kluczem powiązania; etykieta YOLO powinna mieć ten sam rdzeń nazwy. Sam TXT YOLO przechowuje klasy i współrzędne, nie metadane nagrania.
-- Po oznaczaniu pobierz także **wersjonowany snapshot NDJSON** datasetu. Aktualna dokumentacja platformy opisuje w nim m.in. pola `file`, adnotacje, podział i opcjonalne metadane. Zachowaj go obok lokalnego manifestu; nie opieraj archiwum wyłącznie na podpisanych adresach URL zdjęć.
-- Platforma może ponownie kodować JPG. **SHA256 pobranego obrazu może się różnić od lokalnego mimo tej samej klatki.** Lokalny hash służy do kontroli oryginału, a nie jako jedyny klucz późniejszego łączenia.
-- Przyszły importer powinien łączyć po stabilnej nazwie/ID z manifestu i sprawdzać relację 1:1, brakujące/nieznane nazwy, duplikaty oraz zgodność par zdjęcie–etykieta. Przy zmienionych nazwach potrzebna jest jawna mapa: ID obrazu na platformie → lokalny frame_id, potwierdzona na małym eksporcie. Nie łącz po kolejności plików ani samym podobieństwie obrazu.
-- Zrób najpierw próbę z kilkoma klatkami: upload → oznaczenie → eksport. Potwierdź, że pole oryginalnej nazwy pozwala wrócić do lokalnego `frame_id`. Pełną partię eksportuj dopiero po sprawdzeniu tej relacji.
-- Pliki zwrócone zapisuj w nowym folderze, np. `data/imports/kojce_v1/`. Nie nadpisuj nimi lokalnych JPG ani JSON-ów. Jeżeli zmienił się rozmiar obrazu, przyszły importer musi uwzględnić układ współrzędnych etykiet.
+Ramki są zapisywane jako `data/frames/<nagranie>/labels/<klatka>.txt`. Import sprawdza nazwy, lokalne klatki i zachowany manifest eksportu. Nie zgaduje powiązań po kolejności zdjęć ani po podobieństwie. Nie pobiera filmów lub zdjęć z linków w NDJSON i nie zastępuje lokalnych JPG.
 
-Źródło informacji o ponownym kodowaniu, nazwach i NDJSON: [dokumentacja Ultralytics Platform](https://docs.ultralytics.com/platform/data/datasets). Mechanizm automatycznego ponownego łączenia nie został jeszcze wdrożony ani sprawdzony na rzeczywistym eksporcie konta użytkownika.
+Identyczne etykiety są pomijane jako duplikaty. Różne istniejące oznaczenia są zgłaszane jako konflikty; importer ich nie nadpisuje. Pusty, niezatwierdzony lokalny TXT może zostać uzupełniony ramkami. Puste adnotacje w pliku importu pozostają nieoznaczone — nie są automatycznie uznawane za potwierdzony brak świń. Potwierdzenie braku świń nadal wykonujesz w lokalnym edytorze.
 
-## Trzy skrypty — kolejność uruchamiania
+Oryginał wgranego pliku jest zachowywany w `data/imports/uploads/`, a raport i potwierdzenia importu w `data/imports/ultralytics_*.json`. Przy częściowym imporcie poprawne etykiety zostają zapisane, a pozostałe problemy są opisane w raporcie.
+
+## Uruchamianie interfejsów
 
 Wszystkie pliki startowe znajdują się w `pipelines/`. Pozostałe pliki Python w tym folderze są wspólną logiką i nie uruchamia się ich osobno.
 
 | Kolejność | Plik | Jedyna rola |
 | --- | --- | --- |
 | 1 | `pipelines/01_metadata.py` | Uruchamia Streamlit, wykrywa nowe filmy i pozwala uzupełnić metadane. |
-| 2 | `pipelines/02_extract_frames.py` | Z wybranego filmu tworzy JPG, JSON-y i dziennik ekstrakcji. |
-| 3 | `pipelines/03_export_ultralytics.py` | Sprawdza klatki i tworzy paczkę do ręcznego wysłania. |
+| 2 | `pipelines/02_extract_frames.py` | Wspólny interfejs ekstrakcji, podglądu, eksportu i importu. |
+| 3 | `pipelines/03_export_ultralytics.py` | Otwiera ten sam interfejs z kartą eksportu. |
+| 4 | `pipelines/04_import_ultralytics.py` | Otwiera ten sam interfejs z kartą importu. |
 
 Z głównego katalogu projektu, po aktywowaniu `.venv`:
 
 ```sh
 python pipelines/01_metadata.py
-python pipelines/02_extract_frames.py --recording rec_0001 --interval-seconds 3
-python pipelines/03_export_ultralytics.py --name kojce_v1 --recordings rec_0001 rec_0002
+python pipelines/02_extract_frames.py
+python pipelines/03_export_ultralytics.py
 ```
 
-Etap 1 nie wyciąga klatek i nie tworzy paczek. Etap 2 wymaga ID nagrania; etap 3 wymaga nazwy paczki i ID nagrań. Kontrola JPG/JSON jest częścią ekstrakcji i pakowania — nie ma osobnego obowiązkowego kroku sprawdzania.
+Etap 1 służy do metadanych. Ekstrakcja, podgląd zdjęć, eksport i import są dostępne w jednym oknie. Kontrola JPG/JSON jest częścią ekstrakcji, pakowania i importu.
 
 Metadane nagrań pozostają w `data/metadata/recordings.json`, metadane klatek obok JPG w `data/frames/`, a kopie dla paczki w `data/exports/<nazwa>/metadata/`. Kod aplikacji znajduje się w skrypcie etapu 1; folder `data/metadata/` przechowuje dane, nie aplikację.
 
@@ -177,4 +180,4 @@ Metadane nagrań pozostają w `data/metadata/recordings.json`, metadane klatek o
 
 Kod dawnych integracji i poprzednie wersje zmienionych plików trafiły do `data/backups/local_workflow_*/`. Stare `data/unlabeled`, `data/labeled`, historyczne rejestry, backupy JSON i baza FiftyOne nie są usuwane. Nowa ścieżka ich nie potrzebuje i nie włącza starych klatek automatycznie do nowych paczek. Dawne instrukcje w `docs/` dotyczą historycznego przepływu; bieżące kroki opisano wyżej.
 
-Dawne skrypty rejestracji, osobnego sprawdzania, treningu oraz launcher z katalogu głównego zostały zarchiwizowane w `data/backups/pipeline_cleanup_*/`. Trening i import zwrotny z Ultralytics są poza obecnym procesem. Zachowane pliki `splits/*.json` nie są używane podczas tych trzech etapów.
+Dawne skrypty rejestracji, osobnego sprawdzania, treningu oraz launcher z katalogu głównego zostały zarchiwizowane w `data/backups/pipeline_cleanup_*/`. Import zwrotny z Ultralytics jest dostępny w karcie importu; trening pozostaje osobnym etapem. Zachowane pliki `splits/*.json` nie są używane podczas tych trzech etapów.

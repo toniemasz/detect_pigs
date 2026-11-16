@@ -36,6 +36,8 @@ class LocalReview:
 
 
 def class_mapping(data):
+    if not isinstance(data, dict):
+        raise ValueError('Opis klas musi być obiektem z names lub class_names.')
     names = data.get('class_names', data.get('names'))
     if isinstance(names, list):
         names = dict(enumerate(names))
@@ -78,6 +80,19 @@ def label_content(boxes, where):
 
 def txt_content(text, where):
     return label_content([line.split() for line in text.splitlines() if line.strip()], where)
+
+
+def annotation_status(image, metadata):
+    """Wspólny status lokalnych oznaczeń świń dla podglądu i eksportu."""
+    label = image.parent / 'labels' / (image.stem + '.txt')
+    content = txt_content(label.read_text(encoding='utf-8-sig'), label) if label.is_file() else ''
+    if metadata.get('reviewed_negative') is True:
+        if not label.is_file() or content:
+            raise ValueError(f'{image.name}: potwierdzony brak świń wymaga pustej etykiety TXT.')
+        return 'Oznaczone', 'Potwierdzono brak świń'
+    if content:
+        return 'Oznaczone', f'Ramki świń: {len(content.splitlines())}'
+    return 'Do oznaczenia', 'Brak oznaczeń świń'
 
 
 def parse_ndjson(path):
@@ -249,6 +264,7 @@ def import_annotations(source, *, confirmed=False, local_review=None):
         versions = {item.content for item in incoming}
         for item in incoming:
             count = len(item.content.splitlines())
+            row = verified[ident][image.stem][1]
             if (local_review and local_review.replace_sha256 and existing != item.content
                     and label.is_file() and digest(label) == local_review.replace_sha256):
                 atomic_write(label, item.content)
@@ -257,6 +273,13 @@ def import_annotations(source, *, confirmed=False, local_review=None):
                        previous_sha256=local_review.replace_sha256, existing_boxes=old_count,
                        imported_boxes=count)
                 existing = item.content
+            elif (local_review is None and len(versions) == 1 and existing == '' and item.content
+                  and row.get('reviewed_negative') is not True):
+                atomic_write(label, item.content)
+                existing, old_count = item.content, count
+                stats['added'] += 1
+                detail('added', item, 'Uzupełniono pustą, niezatwierdzoną etykietę.', ident,
+                       imported_boxes=count)
             elif (len(versions) > 1 or (existing is not None and existing != item.content)
                   or (local_review and local_review.replace_sha256 and existing is None)):
                 stats['conflicts'] += 1

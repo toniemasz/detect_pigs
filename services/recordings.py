@@ -135,6 +135,7 @@ def source_signature(path):
     stat = Path(path).stat()
     return {'size_bytes': stat.st_size, 'mtime_ns': stat.st_mtime_ns}
 
+
 def probe_video(path):
     import cv2
     path = absolute(path)
@@ -153,12 +154,12 @@ def probe_video(path):
     finally:
         cap.release()
 
+
 def file_identity(path):
     logical = Path(path).expanduser()
     logical = logical if logical.is_absolute() else settings.ROOT / logical
     folder = settings.DATA / 'videos'
     if logical.is_relative_to(folder) and folder.is_symlink() and folder.resolve() == settings.CLOUD_VIDEOS:
-        # Zdalne numery inode mogą zmieniać się po ponownym podłączeniu.
         return str(logical).casefold()
     path = absolute(path)
     if path.exists():
@@ -166,38 +167,41 @@ def file_identity(path):
         return (stat.st_dev, stat.st_ino)
     return str(path.resolve())
 
+
 def discover_recordings():
-    """Wykryj nowe filmy w data/videos, także gdy folder wskazuje na OneDrive."""
+    """Wykryj pliki po nazwie i atrybutach, bez otwierania nagrań."""
     records = read_registry() if registry_path().exists() or (settings.DATA / 'recordings.json').exists() else {}
     updated = copy.deepcopy(records)
     folder = video_folder()
     known_paths = {str(absolute(r['filepath'])).casefold() for r in records.values() if r.get('filepath')}
     known = {file_identity(r['filepath']) for r in records.values() if r.get('filepath')}
     added, errors = [], []
-    folder.mkdir(parents=True, exist_ok=True)
+    if not folder.is_dir():
+        raise FileNotFoundError(f'Folder filmów jest niedostępny: {folder}')
     for path in sorted(folder.rglob('*')):
-        if not path.is_file() or path.suffix.lower() not in VIDEO_SUFFIXES:
+        if path.suffix.lower() not in VIDEO_SUFFIXES or not path.is_file():
             continue
-        if str(path.resolve()).casefold() in known_paths:
+        resolved = str(path.resolve()).casefold()
+        if resolved in known_paths:
             continue
         identity = file_identity(path)
         if identity in known:
             continue
         try:
-            metadata = probe_video(path)
-        except (OSError, ValueError) as exc:
-            errors.append(str(exc))
+            signature = source_signature(path)
+        except OSError as exc:
+            errors.append(f'{path.name}: nie można odczytać atrybutów pliku ({exc})')
             continue
         number = max((int(k.split('_')[1]) for k in updated), default=0) + 1
         ident = f'rec_{number:04d}'
         updated[ident] = {**dict.fromkeys(TEXT_FIELDS), 'recording_id': ident,
                           'filepath': str(path.absolute()), 'pig_count': None,
-                          'sha256': None, 'metadata': metadata,
-                          'source_signature': source_signature(path),
+                          'sha256': None, 'metadata': {'size_bytes': signature['size_bytes']},
+                          'source_signature': signature,
                           'extraction_roi': None, 'extraction_polygon': None,
-                          'metadata_source': 'local video header; manual fields unknown'}
+                          'metadata_source': 'filesystem attributes only; video header not read'}
         known.add(identity)
-        known_paths.add(str(path.resolve()).casefold())
+        known_paths.add(resolved)
         added.append(ident)
     if added or not registry_path().exists():
         write_registry(updated, expected=records)

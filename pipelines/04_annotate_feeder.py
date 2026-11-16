@@ -8,7 +8,6 @@ Plik feeder/labels/<klatka>.txt zawiera ramki świń i od zera do dwóch ramek F
 """
 import argparse
 import json
-import math
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -19,6 +18,7 @@ import cv2
 
 from configs import settings
 from services.datasets import approved_labels, recording_samples
+from services.feeder import saved_feeders
 from services.frames import extraction_folder
 from services.io import atomic_write, write_new
 from services.recordings import read_registry
@@ -266,24 +266,6 @@ class FrameEditor:
                     dialog('Zakres zmiany', 'Wybierz „Tylko ta klatka” lub „Zastosuj do następnych”.')
                     continue
                 return 'accept'
-
-
-def saved_feeders(saved, pigs, target):
-    if not saved.startswith(pigs):
-        raise ValueError(f'{target}: zapis nie odpowiada bieżącym etykietom świń.')
-    boxes = []
-    for line in saved[len(pigs):].splitlines():
-        fields = line.split()
-        if len(fields) != 5 or fields[0] != b'1':
-            raise ValueError(f'{target}: nieprawidłowa etykieta Feeder.')
-        cx, cy, w, h = map(float, fields[1:])
-        rect = [cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2]
-        if w <= 0 or h <= 0 or not all(math.isfinite(v) and -1e-8 <= v <= 1 + 1e-8 for v in rect):
-            raise ValueError(f'{target}: nieprawidłowe współrzędne paśnika.')
-        boxes.append([min(1, max(0, v)) for v in rect])
-    if len(boxes) > 2:
-        raise ValueError(f'{target}: więcej niż dwa paśniki.')
-    return boxes
 
 
 def save_recording(folder, labels, reference):

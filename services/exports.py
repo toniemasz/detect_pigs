@@ -34,12 +34,21 @@ def exported_extractions(recording_ids):
         for ident in exported.keys() & set(manifest['recording_ids']):
             snapshot = folder / 'metadata' / (ident + '_extraction.json')
             if (ident in current and snapshot.is_file()
-                    and json.loads(snapshot.read_text(encoding='utf-8')) == current[ident]):
+                    and json.loads(snapshot.read_text(encoding='utf-8')) == current[ident]
+                    and all(frame + '.jpg' in manifest['frames'] for frame in current[ident]['frames'])):
                 exported[ident].append(folder.resolve())
     return exported
 
 
-def export_recordings(recording_ids, name=None):
+def unannotated_frames(recording_id, *, verify_images=False):
+    from .annotations import annotation_status
+
+    plan, rows = verify_extraction(recording_id, verify_images=verify_images)
+    return plan, [(image, sidecar, row) for image, sidecar, row in rows
+                  if annotation_status(image, row)[0] == 'Do oznaczenia']
+
+
+def export_recordings(recording_ids, name=None, *, only_unannotated=False, progress=None):
     if name is None:
         name = datetime.now().astimezone().strftime('export_%Y%m%d_%H%M%S_%f')
     if not isinstance(name, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_-]*', name):
@@ -53,9 +62,16 @@ def export_recordings(recording_ids, name=None):
     destination = settings.DATA / 'exports' / name
     if destination.exists():
         raise FileExistsError(f'Paczka już istnieje: {destination}')
-    prepared = [verify_extraction(ident) for ident in ids]
-    if not all(rows for _, rows in prepared):
-        raise ValueError('Pusta ekstrakcja')
+    prepared = []
+    for ident in ids:
+        plan, rows = (unannotated_frames(ident, verify_images=True) if only_unannotated
+                      else verify_extraction(ident))
+        if not rows:
+            raise ValueError(f'{ident}: brak zdjęć do eksportu.')
+        prepared.append((plan, rows))
+    total = sum(len(rows) for _, rows in prepared)
+    if progress:
+        progress(0, total)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent, prefix='.' + name) as staging:
         temporary = Path(staging) / name
@@ -79,10 +95,13 @@ def export_recordings(recording_ids, name=None):
                     atomic_write(metadata / sidecar.name, json.dumps(row, ensure_ascii=False, indent=2) + '\n')
                     frames[image.name] = row
                     hashes[row['image_sha256']].append(row['frame_id'])
+                    if progress:
+                        progress(len(frames), total)
         manifest = {'schema_version': 1, 'created_at': datetime.now(timezone.utc).isoformat(),
                     'export_path': str(destination.resolve()),
                     'recording_ids': ids, 'images_zip_sha256': digest(temporary / 'images.zip'),
                     'frame_count': len(frames), 'frames': frames,
+                    'selection': 'unannotated' if only_unannotated else 'all',
                     'identical_image_groups': [v for v in hashes.values() if len(v) > 1],
                     'note': 'Keep locally. Platform may re-encode images; original SHA256 may not match downloaded JPG. Never guess renamed or ambiguous mappings.'}
         atomic_write(temporary / 'manifest.json', json.dumps(manifest, ensure_ascii=False, indent=2) + '\n')

@@ -1,8 +1,14 @@
 """Ekstrakcja, wznowienie i odtworzenie klatek jako jawne operacje."""
 import copy
+from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import math
+import os
+from pathlib import Path
+import shutil
+from tempfile import TemporaryDirectory
 import time
 from datetime import datetime, timezone
 from configs import settings
@@ -19,6 +25,69 @@ def extraction_folder(recording_id):
 
 def read_extraction(recording_id):
     return json.loads((extraction_folder(recording_id) / 'extraction.json').read_text(encoding='utf-8'))
+
+
+@contextmanager
+def downloaded_source(recording_id, progress=None, waiting=None):
+    """Pobierz cały film przed otwarciem; usuń kopię również po błędzie."""
+    recording = read_registry()[canonical_id(recording_id)]
+    source = absolute(recording['filepath'])
+    signature = source_signature(source)
+    size = signature['size_bytes']
+    if size <= 0:
+        raise ValueError('Nagranie jest puste.')
+    with TemporaryDirectory(prefix='detect_pigs_') as temporary:
+        target = Path(temporary) / source.name
+        if shutil.disk_usage(temporary).free < size:
+            raise OSError('Za mało miejsca na tymczasową kopię nagrania.')
+        copied = 0
+        checksum = hashlib.sha256()
+        last_progress = time.monotonic()
+        last_data = time.monotonic()
+        if progress:
+            progress(0, size)
+        with target.open('xb') as outgoing:
+            while copied < size:
+                try:
+                    # Odczyt wywołuje pobranie tylko bieżącego pliku; po chwilowym
+                    # błędzie wracamy do niego, zamiast otwierać kolejne nagranie.
+                    with source.open('rb') as incoming:
+                        incoming.seek(copied)
+                        while chunk := incoming.read(8 * 1024 * 1024):
+                            outgoing.write(chunk)
+                            copied += len(chunk)
+                            checksum.update(chunk)
+                            last_data = time.monotonic()
+                            if copied > size:
+                                raise ValueError('Rozmiar źródła zmienił się podczas pobierania.')
+                            if progress and last_data - last_progress >= 0.25:
+                                progress(copied, size)
+                                last_progress = last_data
+                    if copied != size:
+                        raise ValueError('Odczyt zakończył się przed pobraniem całego nagrania.')
+                except OSError as exc:
+                    if exc.errno not in {errno.EAGAIN, errno.EBUSY, errno.EDEADLK, errno.ETIMEDOUT}:
+                        raise
+                    elapsed = time.monotonic() - last_data
+                    if elapsed >= 30 * 60:
+                        raise TimeoutError(
+                            f'{source.name}: brak postępu pobierania przez 30 minut. '
+                            f'Ostatni błąd: {exc}'
+                        ) from exc
+                    if waiting:
+                        waiting(f'{source.name}: oczekiwanie na dostępność pliku w chmurze '
+                                f'({int(elapsed)} s bez nowych danych). Ponawiam odczyt tego samego '
+                                f'nagrania. Ostatni błąd: {exc}')
+                    time.sleep(2)
+        if copied != size or source_signature(source) != signature:
+            raise ValueError('Nie pobrano całego nagrania lub źródło zmieniło się podczas pobierania.')
+        os.utime(target, ns=(signature['mtime_ns'], signature['mtime_ns']))
+        if recording.get('sha256') and checksum.hexdigest() != recording['sha256']:
+            raise ValueError('Pobrane nagranie ma inną sumę SHA-256 niż zapisane źródło.')
+        if progress:
+            progress(size, size)
+        yield target
+
 
 def _json_text(value):
     return json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + '\n'
@@ -51,7 +120,7 @@ def verify_extraction(recording_id, *, require_complete=True, verify_images=True
         raise ValueError('Powtórzone ID klatki')
     return plan, result
 
-def _prepare(recording_id, interval_seconds, roi, polygon, allow_missing):
+def _prepare(recording_id, interval_seconds, roi, polygon, allow_missing, source_path=None):
     ident = canonical_id(recording_id)
     if type(interval_seconds) not in (int, float) or not math.isfinite(interval_seconds) or interval_seconds <= 0:
         raise ValueError('Interwał musi być dodatni i skończony')
@@ -62,8 +131,11 @@ def _prepare(recording_id, interval_seconds, roi, polygon, allow_missing):
     missing = missing_fields(recording)
     if missing and not allow_missing:
         raise ValueError(f'{ident}: uzupełnij metadane: {", ".join(missing)}')
-    source = absolute(recording['filepath'])
-    read_signature = source_signature(source)
+    original_source = absolute(recording['filepath'])
+    source = Path(source_path) if source_path is not None else original_source
+    read_signature = source_signature(original_source)
+    if source_signature(source) != read_signature:
+        raise ValueError('Kopia lokalna nie odpowiada aktualnemu źródłu. Pobierz nagranie ponownie.')
     signature = read_signature
     expected = recording.get('source_signature')
     if expected is None and (extraction_folder(ident) / 'extraction.json').exists():
@@ -75,7 +147,7 @@ def _prepare(recording_id, interval_seconds, roi, polygon, allow_missing):
         if digest(source) != recording['sha256'] or source_signature(source) != read_signature:
             raise ValueError('Zawartość filmu różni się od zarejestrowanego źródła.')
         signature = expected
-    elif expected is None and source.is_relative_to(settings.CLOUD_VIDEOS) and recording.get('sha256'):
+    elif expected is None and original_source.is_relative_to(settings.CLOUD_VIDEOS) and recording.get('sha256'):
         print(f'{ident}: weryfikacja SHA-256 źródła w chmurze…', flush=True)
         if digest(source) != recording['sha256'] or source_signature(source) != read_signature:
             raise ValueError('Zawartość filmu różni się od zarejestrowanego źródła.')
@@ -99,14 +171,16 @@ def _prepare(recording_id, interval_seconds, roi, polygon, allow_missing):
     config = {'interval_seconds': float(interval_seconds), 'jpeg_quality': 95,
               'roi': roi, 'polygon': polygon}
     return {'ident': ident, 'records': records, 'recording': recording, 'source': source,
-            'signature': signature, 'read_signature': read_signature, 'actual': actual, 'config': config}
+            'original_source': original_source, 'signature': signature,
+            'read_signature': read_signature, 'actual': actual, 'config': config}
 
 
-def extract_frames(recording_id, interval_seconds=3, *, roi=None, polygon=None, allow_missing=False, progress=None):
+def extract_frames(recording_id, interval_seconds=3, *, roi=None, polygon=None, allow_missing=False,
+                   progress=None, source_path=None):
     folder = extraction_folder(recording_id)
     if folder.exists() and any(folder.iterdir()):
         raise FileExistsError(f'{folder}: wybierz jawnie wznowienie albo odtworzenie ekstrakcji.')
-    context = _prepare(recording_id, interval_seconds, roi, polygon, allow_missing)
+    context = _prepare(recording_id, interval_seconds, roi, polygon, allow_missing, source_path)
     return _extract(context, progress)
 
 
@@ -218,7 +292,8 @@ def _extract(context, progress=None):
             target = max(index + 1, round(tick * interval_seconds * actual['frame_rate']))
     finally:
         cap.release()
-    if source_signature(source) != context['read_signature']:
+    if (source_signature(source) != context['read_signature']
+            or source_signature(context['original_source']) != context['read_signature']):
         raise ValueError('Źródło zmieniło się podczas ekstrakcji')
     plan['complete'] = True
     atomic_write(plan_path, _json_text(plan))

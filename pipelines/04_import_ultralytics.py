@@ -1,6 +1,8 @@
-"""Wybierz eksport Platform i zaimportuj ręcznie zatwierdzone ramki."""
+"""Otwórz wspólny interfejs z kartą importu oznaczeń Ultralytics."""
 
 # %% Import anotacji z Ultralytics
 if __name__ == '__main__':
-    from pipelines.import_dialog import import_from_dialog
-    import_from_dialog()
+    from pathlib import Path
+    import runpy
+
+    runpy.run_path(str(Path(__file__).with_name('02_extract_frames.py')), run_name='__main__')

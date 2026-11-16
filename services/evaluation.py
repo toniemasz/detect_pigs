@@ -28,7 +28,7 @@ def _boxes(path, columns, count):
 
 
 def frame_comparison(image, output, native, confidence):
-    """Dopasuj ramki do GT przy wybranym confidence i IoU > 0.5 (jedna klasa pig)."""
+    """Dopasuj ramki do GT przy wybranym confidence i IoU > 0.5 (jedna klasa)."""
     import torch
     from PIL import Image
     from ultralytics.data.utils import img2label_paths
@@ -44,11 +44,11 @@ def frame_comparison(image, output, native, confidence):
     pred = (_boxes(pred_path, 6, n_pred) if n_pred or pred_path.exists()
             else torch.empty((0, 6)))
     if (gt[:, 0] != 0).any() or (pred[:, 0] != 0).any():
-        raise ValueError(f'{image.name}: oczekiwano jednej klasy 0 (pig).')
+        raise ValueError(f'{image.name}: oczekiwano jednej klasy 0.')
     with Image.open(image) as source:
         w, h = source.size
     scale = torch.tensor([w, h, w, h])
-    matrix = ConfusionMatrix(names={0: 'pig'}, save_matches=True)
+    matrix = ConfusionMatrix(names={0: 'object'}, save_matches=True)
     matrix.process_batch(
         {'cls': pred[:, 0], 'bboxes': xywh2xyxy(pred[:, 1:5]) * scale, 'conf': pred[:, 5]},
         {'cls': gt[:, 0], 'bboxes': xywh2xyxy(gt[:, 1:5]) * scale},
@@ -56,7 +56,7 @@ def frame_comparison(image, output, native, confidence):
     return matrix.matches
 
 
-def plot_comparison(image, matches):
+def plot_comparison(image, matches, *, missed='pominięta świnia'):
     import matplotlib.pyplot as plt
     from matplotlib.patches import Rectangle
     from PIL import Image
@@ -65,7 +65,7 @@ def plot_comparison(image, matches):
         rgb = source.convert('RGB')
     fig, axes = plt.subplots(1, 2, figsize=(15, 7), layout='constrained')
     for ax, title, groups in [
-        (axes[0], 'Adnotacje · czerwony = pominięta świnia', [('GT', 'limegreen'), ('FN', 'red')]),
+        (axes[0], f'Adnotacje · czerwony = {missed}', [('GT', 'limegreen'), ('FN', 'red')]),
         (axes[1], 'Predykcje · zielony = trafienie, pomarańczowy = fałszywy alarm',
          [('TP', 'limegreen'), ('FP', 'darkorange')]),
     ]:
