@@ -12,7 +12,7 @@ from PIL import Image, ImageOps
 
 from configs import settings
 from .contact import rectangle
-from .datasets import validate_split
+from .datasets import dataset_reference, load_dataset, saved_split
 from .io import absolute, write_new
 from .recordings import read_registry
 
@@ -34,9 +34,11 @@ def collect_cases(runs, photo_ids=None):
     for run in runs:
         run = Path(run)
         config = json.loads((run / 'parameters.json').read_text())
-        if parameters is not None and parameters != config:
+        if parameters is None:
+            parameters = config
+        # Starsze parametry zachowują oryginalną postać w zatwierdzonych sesjach review.
+        if {'feeder_source': 'model', **parameters} != {'feeder_source': 'model', **config}:
             raise ValueError('Wybierz wyniki etapu 10 z tymi samymi modelami i parametrami kontaktu.')
-        parameters = config
         for frame in json.loads((run / 'contacts.json').read_text()):
             pigs = [pig for pig in frame['pigs'] if pig['at_feeder'] is True]
             if not pigs:
@@ -161,20 +163,25 @@ def approved_cases(folder):
     return sorted(approved, key=lambda c: tuple(c[k] for k in KEY))
 
 
-def export_dataset(review, destination, split, size=224):
-    validate_split(split, read_registry())
+def export_dataset(review, destination, size=224, *, dataset_name='jasne_v1', dataset_version=None):
     if destination.exists():
         raise FileExistsError(destination)
+    selected = load_dataset(dataset_name, dataset_version)
+    frames = {Path(sample['image']).stem for samples in selected['samples'].values() for sample in samples}
+    approved = approved_cases(review)
+    cases = [case for case in approved if case['frame_id'] in frames]
+    print(f'Wybrano {len(cases)} z {len(approved)} zatwierdzonych przypadków według wersji zbioru.')
+    split = saved_split((case['recording_id'] for case in cases),
+                        dataset_name=dataset_name, dataset_version=selected['version'])
     parts = {ident: part for part, ids in split.items() for ident in ids}
-    cases = approved_cases(review)
     for case in cases:
         if case['recording_id'] not in parts:
             raise ValueError(f"Przypisz {case['recording_id']} do części zbioru.")
         case['split'] = parts[case['recording_id']]
         case['file'] = f"{case['frame_id']}_P{case['pig_id']}.png"
-    if {c['label'] for c in cases if c['split'] == 'train'} != set(CLASSES):
+    if selected['purpose'] == 'training' and {c['label'] for c in cases if c['split'] == 'train'} != set(CLASSES):
         raise ValueError('Trening wymaga zatwierdzonych przykładów wszystkich trzech klas.')
-    if any(not any(c['split'] == p for c in cases) for p in ('val', 'test')):
+    if any(not any(c['split'] == p for c in cases) for p in ('val', 'test') if selected['recordings'][p]):
         raise ValueError('Walidacja i test wymagają zatwierdzonych przykładów.')
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as tmp:
@@ -191,7 +198,8 @@ def export_dataset(review, destination, split, size=224):
                     path = stage / variant / case['split'] / case['label'] / case['file']
                     classifier_image(crop, size).save(path)
         parameters = json.loads((review / 'cases.json').read_text())['parameters']
-        manifest = dict(size=size, split=split, contact=parameters, cases=cases)
+        manifest = dict(size=size, split=split, contact=parameters, cases=cases,
+                        purpose=selected['purpose'], **dataset_reference(selected))
         (stage / 'manifest.json').write_text(json.dumps(manifest, indent=2))
         destination.mkdir()
         try:

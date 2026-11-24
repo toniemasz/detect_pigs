@@ -191,28 +191,30 @@ def test_notebook_import_and_parameters_do_not_load_models(monkeypatch):
     monkeypatch.setattr(xai, 'capture_features', unexpected)
     scope = {'figures': {}}
     cells = notebook_cells()
-    for name in ('xai-setup', 'xai-input', 'xai-method'):
+    for name in ('setup',):
         exec(compile(''.join(cells[name]['source']), name, 'exec'), scope)
     assert not any(name.startswith('RUN_') for name in scope)
-    assert 'xai.detect(context)' in ''.join(cells['xai-detect']['source'])
+    assert 'xai.detect(context)' in ''.join(cells['detect']['source'])
 
 
-@pytest.mark.parametrize('cell_id', ['xai-analysis', 'xai-eigen', 'xai-occlusion'])
-def test_notebook_plots_service_results_without_saving(cell_id, tmp_path):
+@pytest.mark.parametrize('cell_id', ['features', 'eigen', 'occlusion'])
+def test_notebook_plots_service_results_without_saving(cell_id, tmp_path, monkeypatch):
     import matplotlib.pyplot as plt
     cells = notebook_cells()
     scope = {'figures': {}}
-    for name in ('xai-setup', 'xai-input', 'xai-method'):
+    for name in ('setup',):
         exec(''.join(cells[name]['source']), scope)
     image = np.full((8, 8, 3), 100, np.uint8)
-    scope.update(PIG_INDEX=0, FEATURE_LAYERS=[0, 1], CAM_LAYER=0,
-                 MAX_OCCLUSIONS=2, PATCH_SIZE=2, STEP=4, FILL_BGR=(0, 0, 0), OUTPUT_DIR=tmp_path / 'outputs')
-    scope['context'] = {'model': OcclusionModel() if cell_id == 'xai-occlusion' else FeatureModel(),
+    monkeypatch.chdir(tmp_path)
+    model = FeatureModel()
+    model.layers.extend(Layer() for _ in range(21))
+    scope.update(PIG_INDEX=0, CAM_LAYER=19, REGION=(0, 0, 8, 8))
+    scope['context'] = {'model': OcclusionModel() if cell_id == 'occlusion' else model,
                         'image': image, 'boxes': np.array([[0, 0, 4, 4, .8, 0]]), 'options': {},
                         'image_path': Path('synthetic.jpg'), 'model_path': Path('fake.pt')}
     try:
         exec(''.join(cells[cell_id]['source']), scope)
         assert scope['figures']
-        assert not scope['OUTPUT_DIR'].exists()
+        assert not list(tmp_path.iterdir())
     finally:
         plt.close('all')

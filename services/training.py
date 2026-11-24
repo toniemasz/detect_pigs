@@ -1,9 +1,10 @@
 """Obsługa eksperymentu dla notebooka 05. Import nie ładuje modeli."""
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import csv
 from importlib.metadata import version
 from pathlib import Path
-from tempfile import mkdtemp
+import shutil
+from tempfile import mkdtemp, TemporaryDirectory
 
 import yaml
 
@@ -57,7 +58,34 @@ def last_metrics(run):
     return rows[-1]
 
 
-def validate_checkpoint(run, part, *, device=None, plots=False, **options):
+@contextmanager
+def evaluation_dataset(data, part):
+    """YOLO może zapisać cache etykiet lub naprawić JPG. Pracuj na kopii ocenianej części."""
+    config = yaml.safe_load(data.read_text())
+    if part not in ('val', 'test') or part not in config:
+        raise ValueError(f'Brak zbioru do oceny: {part}')
+    folder = Path(config.get('path', data.parent))
+    listing = folder / config[part]
+    images = ([folder / line for line in listing.read_text().splitlines()] if listing.is_file()
+              else sorted(listing.glob('*.jpg')))
+    with TemporaryDirectory() as tmp:
+        stage = Path(tmp)
+        image_dir = stage / 'images' / part
+        label_dir = stage / 'labels' / part
+        image_dir.mkdir(parents=True)
+        label_dir.mkdir(parents=True)
+        for image in images:
+            label = folder / 'labels' / part / image.with_suffix('.txt').name
+            shutil.copyfile(image, image_dir / image.name)
+            shutil.copyfile(label, label_dir / label.name)
+        paths = {key: str(folder / config[key]) for key in ('train', 'val', 'test') if config.get(key)}
+        paths[part] = str(image_dir)
+        path = stage / 'dataset.yaml'
+        path.write_text(yaml.safe_dump({**config, **paths, 'path': tmp}))
+        yield path
+
+
+def validate_checkpoint(run, part, *, device=None, plots=False, output=None, **options):
     """Oceń best.pt na zapisanym podziale i zwróć wynik Ultralytics oraz katalog oceny."""
     from ultralytics import YOLO
 
@@ -67,16 +95,18 @@ def validate_checkpoint(run, part, *, device=None, plots=False, **options):
     best = run / 'weights/best.pt'
     if not best.is_file():
         raise FileNotFoundError(best)
-    output = run / f'ocena_{part}'
-    if options.get('save_txt'):  # YOLO dopisuje detekcje do istniejących plików etykiet.
+    dataset = evaluation_dataset(data, part) if output is not None else nullcontext(data)
+    if output is None and options.get('save_txt'):  # YOLO dopisuje detekcje do istniejących plików etykiet.
         output = Path(mkdtemp(prefix=f'{part}_', dir=run))
-    metrics = YOLO(str(best)).val(data=str(data), split=part, device=device,
-                                  project=str(run), name=output.name, exist_ok=True, plots=plots, **options)
+    output = Path(output) if output is not None else run / f'ocena_{part}'
+    with dataset as evaluation:
+        metrics = YOLO(str(best)).val(data=str(evaluation), split=part, device=device,
+                                      project=str(output.parent), name=output.name, exist_ok=True, plots=plots, **options)
     values = {key: float(metrics.results_dict[key]) for key in metrics.keys}
     atomic_write(output / 'metrics.yaml', yaml.safe_dump({'checkpoint': best.name, 'metrics': values}))
     return metrics, output
 
 
-def evaluate(run, part, device=None):
-    metrics, _ = validate_checkpoint(run, part, device=device)
+def evaluate(run, part, device=None, *, output=None):
+    metrics, _ = validate_checkpoint(run, part, device=device, output=output)
     return {key: float(metrics.results_dict[key]) for key in metrics.keys}

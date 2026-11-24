@@ -1,5 +1,6 @@
-# Wpisz całe nagrania, np. [rec_0001, rec_0002]. Każde ID tylko raz.
-# Train i val są wymagane. Test może pozostać pusty.
-train: [rec_0001, rec_0002]
-val: []
-test: []
+# Historyczne ustawienia pojedynczego podziału; zachowane jako odniesienie.
+# Aktualne zbiory i cele są wersjonowane w data/metadata/datasets.json.
+percentages:
+  train: 70
+  val: 15
+  test: 15

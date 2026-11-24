@@ -1,4 +1,5 @@
-"""Przygotuj listy zdjęć YOLO z ręcznego podziału całych nagrań."""
+"""Podział całych nagrań i przygotowanie list zdjęć YOLO."""
+from contextlib import contextmanager
 import hashlib
 import json
 import re
@@ -13,14 +14,212 @@ from .annotations import parse_ndjson, parse_zip, txt_content
 from .exports import export_manifests
 from .feeder import export_feeder_labels
 from .frames import extraction_folder, read_extraction, verify_extraction
-from .io import digest
+from .io import atomic_write, digest
 from .recordings import file_identity, read_registry
 
 
-TRAINING_DIR = Path('/Users/tomaszfirlej/PycharmProjects/detect_pigs/results/training')
+TRAINING_DIR = settings.ROOT / 'results/training'
+SPLIT_LABELS = {'train': 'Treningowy', 'val': 'Walidacyjny', 'test': 'Testowy'}
 
 
-def validate_split(split, records):
+def dataset_catalog():
+    path = settings.DATA / 'metadata/datasets.json'
+    return json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+
+
+def load_dataset(name, version=None):
+    versions = dataset_catalog().get(name, [])
+    if not versions:
+        raise ValueError(f'Nieznany zbiór: {name}. Utwórz go na stronie podziału danych.')
+    if version is None:
+        return versions[-1]
+    for item in versions:
+        if item['version'] == version:
+            return item
+    raise ValueError(f'{name}: brak wersji {version}.')
+
+
+def recording_lighting(record):
+    # Kojce X3 i X4 są jaśniejsze mimo opisów „Słabe oświetlenie”.
+    if str(record.get('pen') or '').strip().endswith(('3', '4')):
+        return 'bright'
+    return 'dark' if 'słabe oświetlenie' in (record.get('description') or '').casefold() else 'bright'
+
+
+def pen_key(ident, records):
+    pen = tuple(str(records[ident].get(key) or '').strip() for key in ('farm', 'building', 'pen'))
+    return pen if all(value and value != '-' for value in pen) else (ident,)
+
+
+def dataset_reference(dataset):
+    return {'dataset_name': dataset['name'], 'dataset_version': dataset['version']}
+
+
+def capture_samples(ids):
+    """Zamroź listę klatek i treść zatwierdzonych etykiet, nie kopiując filmów."""
+    approvals = approved_labels()
+    captured = {}
+    for ident in sorted(ids):
+        folder = extraction_folder(ident)
+        if not (folder / 'extraction.json').exists() or not read_extraction(ident)['complete']:
+            captured[ident] = []
+            continue
+        samples = recording_samples(ident, approvals, verify_images=False)
+        with TemporaryDirectory() as tmp:
+            feeder_samples = export_feeder_labels(samples, folder, Path(tmp))
+            feeders = {image.name: label.read_bytes().decode('utf-8') for image, label, _, _ in feeder_samples}
+        captured[ident] = [dict(image=str(image.relative_to(settings.ROOT)), image_sha256=image_hash,
+                                pig_label=label.read_bytes().decode('utf-8'), feeder_label=feeders.get(image.name))
+                           for image, label, image_hash, _ in samples]
+    return captured
+
+
+def save_dataset(name, split, targets, *, lighting='all', purpose='training', expected_version=0):
+    """Każdy zapis tworzy niezmienną wersję; poprzednie pozostają w katalogu."""
+    from datetime import datetime, timezone
+    from fcntl import flock, LOCK_EX
+    import shutil
+
+    if not re.fullmatch(r'[\w-][\w. -]{0,99}', name) or name.endswith(('.', ' ')):
+        raise ValueError('Nazwa zbioru: do 100 znaków, bez ścieżki.')
+    if lighting not in ('all', 'bright', 'dark') or purpose not in ('training', 'evaluation'):
+        raise ValueError('Nieprawidłowy rodzaj zbioru lub oświetlenia.')
+    if (set(targets) != set(SPLIT_LABELS) or any(type(v) is not int or not 0 <= v <= 100 for v in targets.values())
+            or sum(targets.values()) != 100):
+        raise ValueError('Docelowe udziały muszą być liczbami całkowitymi od 0 do 100 i sumować się do 100%.')
+    if purpose == 'training' and (not targets['train'] or not targets['val']):
+        raise ValueError('Zbiór treningowy wymaga dodatnich celów train i val.')
+    if purpose == 'evaluation' and targets['train']:
+        raise ValueError('Zbiór ewaluacyjny nie ma części treningowej.')
+    records = read_registry()
+    split = {part: sorted(ids) for part, ids in split.items()}
+    validate_split(split, records, purpose=purpose)
+    conflicts = leakage_warnings(split, records)
+    if conflicts:
+        raise ValueError('Rozdziel całe kojce. ' + conflicts[0])
+    ids = [ident for group in split.values() for ident in group]
+    if lighting != 'all' and any(recording_lighting(records[i]) != lighting for i in ids):
+        raise ValueError('Wybrane nagrania nie pasują do oświetlenia zbioru. Popraw opis w metadanych lub wybór nagrań.')
+    samples = capture_samples(ids)
+    path = settings.DATA / 'metadata/datasets.json'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_suffix('.lock').open('a') as lock:
+        flock(lock, LOCK_EX)
+        catalog = dataset_catalog()
+        versions = catalog.get(name, [])
+        if len(versions) != expected_version:
+            raise ValueError('Zbiór zmienił się od odczytu albo nazwa jest zajęta. Odśwież stronę.')
+        # Samodzielny test chronimy także przed treningiem w innym nazwanym zbiorze.
+        for other_versions in catalog.values():
+            for other in other_versions:
+                if purpose == 'training' and other['purpose'] == 'evaluation':
+                    held = other['recordings']['test']
+                    used = split['train'] + split['val']
+                elif purpose == 'evaluation' and other['purpose'] == 'training':
+                    held = split['test']
+                    used = other['recordings']['train'] + other['recordings']['val']
+                else:
+                    continue
+                if {pen_key(i, records) for i in held} & {pen_key(i, records) for i in used}:
+                    raise ValueError(f'Test koliduje z treningiem lub walidacją zbioru {other["name"]}, '
+                                     f'wersja {other["version"]}. Wybierz niezależne kojce.')
+        item = dict(name=name, version=len(versions) + 1, created_at=datetime.now(timezone.utc).isoformat(),
+                    purpose=purpose, lighting=lighting, targets=targets, recordings=split, samples=samples,
+                    recording_metadata={i: records[i] for i in ids})
+        if path.exists():
+            backup = settings.DATA / 'backups' / f'datasets_{datetime.now(timezone.utc):%Y%m%dT%H%M%S%fZ}.json'
+            backup.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, backup)
+        catalog.setdefault(name, []).append(item)
+        atomic_write(path, json.dumps(catalog, ensure_ascii=False, indent=2) + '\n')
+    return item
+
+
+def suggest_additions(dataset, ids):
+    """Proponuj tylko nowe nagrania; zapisane przydziały pozostają stałe."""
+    records = read_registry()
+    split = {part: list(group) for part, group in dataset['recordings'].items()}
+    known = {i for group in split.values() for i in group}
+    groups = {}
+    for ident in sorted(set(ids) - known):
+        if dataset['lighting'] != 'all' and recording_lighting(records[ident]) != dataset['lighting']:
+            continue
+        groups.setdefault(pen_key(ident, records), []).append(ident)
+    # Powtarzalna kolejność niezależna od nazw i kolejności dodawania plików.
+    ordered = sorted(groups.items(), key=lambda item: hashlib.sha256(repr(item[0]).encode()).hexdigest())
+    total = len(known) + sum(map(len, groups.values()))
+    for pen, new in ordered:
+        existing = [part for part, group in split.items() if any(pen_key(i, records) == pen for i in group)]
+        choices = existing or [part for part, target in dataset['targets'].items() if target > 0]
+        # Uwzględnij brakującą liczbę nagrań i udział oświetlenia w danej części.
+        kind = recording_lighting(records[new[0]])
+        kind_total = sum(recording_lighting(records[i]) == kind for i in known | set(ids))
+        part = max(choices, key=lambda p: (
+            total * dataset['targets'][p] / 100 - len(split[p])
+            + kind_total * dataset['targets'][p] / 100
+            - sum(recording_lighting(records[i]) == kind for i in split[p])))
+        split[part].extend(new)
+    return {part: sorted(group) for part, group in split.items()}
+
+
+def saved_split(recording_ids=None, *, dataset_name='jasne_v1', dataset_version=None):
+    dataset = load_dataset(dataset_name, dataset_version)
+    split = dataset['recordings']
+    if recording_ids is not None:
+        ids = set(recording_ids)
+        selected = {i for group in split.values() for i in group}
+        if ids - selected:
+            raise ValueError(f'Nagrania spoza wybranego zbioru: {sorted(ids - selected)}')
+        split = {part: [i for i in group if i in ids] for part, group in split.items()}
+    return validate_split(split, read_registry(), purpose=dataset['purpose'])
+
+
+def print_split(split, counts=None):
+    """Czytelny podgląd używanego podziału w notebookach."""
+    records = read_registry()
+    total = sum(map(len, split.values()))
+    for part, label in SPLIT_LABELS.items():
+        ids = split[part]
+        samples = f", próbki: {counts[part]}" if counts is not None else ''
+        print(f'{label} ({part}): {len(ids)} nagrań ({len(ids) / total:.1%}){samples}' if total
+              else f'{label} ({part}): 0 nagrań{samples}')
+        for ident in ids:
+            print(f"  {ident} — {Path(records[ident].get('filepath') or ident).name}")
+
+
+def training_split(dataset_name='jasne_v1', dataset_version=None, *, feeder=False):
+    dataset = load_dataset(dataset_name, dataset_version)
+    if dataset['purpose'] != 'training':
+        raise ValueError('Zbiór służy wyłącznie do oceny; wybierz zbiór treningowy.')
+    return validate_split(dataset['recordings'], read_registry())
+
+
+def cross_validation_splits(dataset_name='jasne_v1', dataset_version=None):
+    """Osobny wariant: rotacja kojców tylko w train + val, ze stałym testem."""
+    split = training_split(dataset_name, dataset_version)
+    records = load_dataset(dataset_name, dataset_version)['recording_metadata']
+    groups = {}
+    for ident in split['train'] + split['val'] + split['test']:
+        pen = tuple(str(records[ident].get(key) or '').strip() for key in ('farm', 'building', 'pen'))
+        if not all(value and value != '-' for value in pen):
+            raise ValueError(f'{ident}: walidacja krzyżowa wymaga gospodarstwa, budynku i kojca.')
+        groups.setdefault(pen, []).append(ident)
+    test = set(split['test'])
+    pool = []
+    for pen, ids in sorted(groups.items()):
+        if test.intersection(ids):
+            if not set(ids).issubset(test):
+                raise ValueError(f'{pen}: kojec testowy występuje też w train/val. Popraw podział na stronie.')
+        else:
+            pool.append(ids)
+    if len(pool) < 2:
+        raise ValueError('Walidacja krzyżowa wymaga co najmniej dwóch kojców poza testem.')
+    return {index + 1: {'train': sorted(ident for group in pool if group is not ids for ident in group),
+                        'val': sorted(ids), 'test': split['test']}
+            for index, ids in enumerate(pool)}
+
+
+def validate_split(split, records, *, purpose='training'):
     """Wszystkie przydziały ręczne, na poziomie całego nagrania."""
     if not isinstance(split, dict) or set(split) != {'train', 'val', 'test'}:
         raise ValueError('Podział musi zawierać dokładnie train, val, test')
@@ -38,8 +237,10 @@ def validate_split(split, records):
             source = records[ident].get('filepath')
             if source and sources.setdefault(file_identity(source), part) != part:
                 raise ValueError(f'{ident}: ten sam plik nagrania występuje w różnych zbiorach.')
-    if not split['train'] or not split['val']:
+    if purpose == 'training' and (not split['train'] or not split['val']):
         raise ValueError('Wybierz co najmniej jedno nagranie do train i jedno do val.')
+    if purpose == 'evaluation' and (split['train'] or not (split['val'] or split['test'])):
+        raise ValueError('Zbiór ewaluacyjny wymaga val lub test i pustego train.')
     return split
 
 
@@ -151,8 +352,10 @@ def leakage_warnings(split, records):
 
 
 def dataset_config(folder, split, class_name=settings.CLASS_NAME):
-    return {'path': str(folder), **{part: f'{part}.txt' for part in split if split[part]},
-            'names': {0: class_name}}
+    paths = {part: f'{part}.txt' for part in split if split[part]}
+    if not split['train']:
+        paths = {'train': None, 'val': paths.get('val', paths.get('test')), **paths}
+    return {'path': str(Path(folder).resolve()), **paths, 'names': {0: class_name}}
 
 
 def sample_digest(rows):
@@ -162,65 +365,109 @@ def sample_digest(rows):
     return checksum.hexdigest()
 
 
-def prepare_dataset(name, split=None, *, feeder=False):
-    """Zapisz nowy eksperyment dopiero po sprawdzeniu wszystkich wybranych nagrań."""
+def write_detection_dataset(run, dataset, split, *, feeder=False, purpose='training'):
+    """Odtwórz dokładnie zamrożone próbki; nowe etykiety wymagają nowej wersji."""
+    folder = run / 'dataset'
+    folder.mkdir(parents=True)
+    hashes, seen = {}, {}
+    label_key = 'feeder_label' if feeder else 'pig_label'
+    for part, ids in split.items():
+        if not ids:
+            continue
+        images, labels = folder / 'images' / part, folder / 'labels' / part
+        images.mkdir(parents=True)
+        labels.mkdir(parents=True)
+        rows = []
+        for ident in ids:
+            samples = [s for s in dataset['samples'][ident] if s.get(label_key) is not None]
+            if not samples:
+                raise ValueError(f'{ident}: brak zapisanych etykiet {"paśnika" if feeder else "świń"} '
+                                 f'w zbiorze {dataset["name"]}, wersja {dataset["version"]}. '
+                                 'Uzupełnij anotacje i zapisz nową wersję zbioru na stronie.')
+            for sample in samples:
+                image = settings.ROOT / sample['image']
+                if digest(image) != sample['image_sha256']:
+                    raise ValueError(f'{image.name}: obraz zmienił się od zapisania wersji zbioru.')
+                if seen.setdefault(sample['image_sha256'], part) != part:
+                    raise ValueError(f'Identyczny obraz występuje w różnych częściach: {image.name}')
+                (images / image.name).symlink_to(image)
+                content = sample[label_key].encode('utf-8')
+                (labels / image.with_suffix('.txt').name).write_bytes(content)
+                rows.append((f'./images/{part}/{image.name}', sample['image_sha256'], hashlib.sha256(content).hexdigest()))
+        (folder / f'{part}.txt').write_text(''.join(path + '\n' for path, _, _ in rows), encoding='utf-8')
+        hashes[part] = sample_digest(rows)
+    class_name = 'feeder' if feeder else settings.CLASS_NAME
+    config = dataset_config(folder, split, class_name)
+    (folder / 'dataset.yaml').write_text(yaml.safe_dump(config, sort_keys=False), encoding='utf-8')
+    snapshot = dict(recordings=split, samples_sha256=hashes, class_name=class_name, purpose=purpose,
+                    recording_metadata=dataset['recording_metadata'], **dataset_reference(dataset))
+    (folder / 'experiment.yaml').write_text(yaml.safe_dump(snapshot, sort_keys=False), encoding='utf-8')
+    return folder / 'dataset.yaml'
+
+
+def prepare_dataset(name, *, dataset_name='jasne_v1', dataset_version=None, feeder=False, validation_fold=None):
+    """Przygotuj trening z konkretnej wersji wybranego zbioru."""
     if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]*', name):
         raise ValueError('Nazwa eksperymentu może zawierać litery, cyfry, myślniki i podkreślenia.')
-    root = settings.ROOT / 'results/feeder_detection/training' if feeder else TRAINING_DIR
+    root = settings.ROOT / ('results/feeder_detection/training' if feeder else 'results/training')
     run = root / name
     if run.exists():
-        raise FileExistsError(f'{run}: wybierz nową nazwę albo użyj istniejącego eksperymentu.')
-    records = read_registry()
-    if split is None:  # Dotychczasowe wywołanie z terminala.
-        source = settings.ROOT / 'configs/split.yaml'
-        text = source.read_text(encoding='utf-8')
-        node = yaml.compose(text, Loader=yaml.SafeLoader)
-        if isinstance(node, yaml.MappingNode) and len(node.value) != 3:
-            raise ValueError(f'{source}: wpisz train, val i test dokładnie raz.')
-        split = yaml.safe_load(text)
-    validate_split(split, records)
-    for warning in leakage_warnings(split, records):
-        print('Uwaga:', warning)
-    approvals = approved_labels()
-    seen = {}
-    hashes = {}
+        raise FileExistsError(f'{run}: wybierz nową nazwę albo wznów istniejący trening.')
+    dataset = load_dataset(dataset_name, dataset_version)
+    split = training_split(dataset_name, dataset['version'])
+    if validation_fold is not None:
+        if feeder:
+            raise ValueError('Rotacja kojców dotyczy osobnego notebooka walidacji krzyżowej świń.')
+        split = cross_validation_splits(dataset_name, dataset['version'])[validation_fold]
     root.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=root) as tmp:
-        stage = Path(tmp) / 'dataset'
-        stage.mkdir()
-        for part, ids in split.items():
-            if not ids:
-                continue
-            images = stage / 'images' / part
-            labels = stage / 'labels' / part
-            images.mkdir(parents=True)
-            labels.mkdir(parents=True)
-            rows = []
-            for ident in ids:
-                samples = recording_samples(ident, approvals)
-                if feeder:
-                    samples = export_feeder_labels(samples, extraction_folder(ident), labels)
-                if not samples:
-                    raise ValueError(f'{ident}: brak zatwierdzonych klatek.')
-                for image, label, image_hash, label_hash in samples:
-                    if seen.setdefault(image_hash, part) != part:
-                        raise ValueError(f'Identyczne zdjęcie w różnych zbiorach: {image.name}')
-                    (images / image.name).symlink_to(image)
-                    if not feeder:
-                        (labels / label.name).symlink_to(label)
-                    rows.append((f'./images/{part}/{image.name}', image_hash, label_hash))
-            (stage / f'{part}.txt').write_text(''.join(path + '\n' for path, _, _ in rows), encoding='utf-8')
-            hashes[part] = sample_digest(rows)
-        class_name = 'feeder' if feeder else settings.CLASS_NAME
-        config = dataset_config(run / 'dataset', split, class_name)
-        (stage / 'dataset.yaml').write_text(yaml.safe_dump(config, sort_keys=False), encoding='utf-8')
-        snapshot = {'recordings': split, 'samples_sha256': hashes}
-        if feeder:
-            snapshot['class_name'] = class_name
-        (stage / 'experiment.yaml').write_text(yaml.safe_dump(snapshot, sort_keys=False), encoding='utf-8')
-        run.mkdir()  # rezerwuje nazwę również przy równoczesnym przygotowaniu
-        stage.rename(run / 'dataset')
+        stage = Path(tmp)
+        write_detection_dataset(stage, dataset, split, feeder=feeder)
+        config = dataset_config(run / 'dataset', split, 'feeder' if feeder else settings.CLASS_NAME)
+        (stage / 'dataset/dataset.yaml').write_text(yaml.safe_dump(config, sort_keys=False), encoding='utf-8')
+        run.mkdir()
+        (stage / 'dataset').rename(run / 'dataset')
     return run
+
+
+@contextmanager
+def selected_dataset(dataset_name, dataset_version, part, *, feeder=False):
+    """Tymczasowy zbiór do oceny lub predykcji na zapisanych klatkach."""
+    if part not in ('val', 'test'):
+        raise ValueError('Wybierz val albo test.')
+    dataset = load_dataset(dataset_name, dataset_version)
+    if not dataset['recordings'][part]:
+        raise ValueError(f'{dataset_name}: brak części {part}.')
+    split = {key: dataset['recordings'][key] if key == part else [] for key in SPLIT_LABELS}
+    with TemporaryDirectory() as tmp:
+        run = Path(tmp)
+        write_detection_dataset(run, dataset, split, feeder=feeder, purpose='evaluation')
+        yield run
+
+
+def check_evaluation_overlap(model_run, dataset_name, dataset_version, part):
+    """Nie przedstawiaj danych treningowych modelu jako niezależnej ewaluacji."""
+    model_run = Path(model_run)
+    path = model_run / 'dataset/experiment.yaml'
+    if path.is_file():
+        snapshot = yaml.safe_load(path.read_text())
+        trained = snapshot['recordings']
+        model_records = snapshot.get('recording_metadata') or read_registry()
+    elif (model_run / 'config.yaml').is_file():
+        snapshot = yaml.safe_load((model_run / 'config.yaml').read_text())
+        trained = snapshot['split']
+        model_records = snapshot.get('recordings') or read_registry()
+    else:
+        raise ValueError(f'{model_run}: brak informacji o danych treningowych; nie można potwierdzić niezależności oceny.')
+    dataset = load_dataset(dataset_name, dataset_version)
+    evaluated = dataset['recordings'][part]
+    used = trained['train'] + (trained['val'] if part == 'test' else [])
+    overlap = set(evaluated) & set(used)
+    pens = {pen_key(i, model_records) for i in used}
+    overlap.update(i for i in evaluated if pen_key(i, dataset['recording_metadata']) in pens)
+    if overlap:
+        raise ValueError(f'Ocena nie jest niezależna: {", ".join(sorted(overlap))} lub ich kojce '
+                         'uczestniczyły w treningu' + (' / doborze modelu.' if part == 'test' else '.'))
 
 
 def verify_dataset(run):
@@ -230,9 +477,12 @@ def verify_dataset(run):
         return verify_legacy_dataset(run)
     folder = run / 'dataset'
     snapshot = yaml.safe_load((folder / 'experiment.yaml').read_text(encoding='utf-8'))
-    split = validate_split(snapshot['recordings'], read_registry())
+    split = validate_split(snapshot['recordings'], read_registry(), purpose=snapshot.get('purpose', 'training'))
     path = folder / 'dataset.yaml'
-    if yaml.safe_load(path.read_text(encoding='utf-8')) != dataset_config(folder, split, snapshot.get('class_name', settings.CLASS_NAME)):
+    config = yaml.safe_load(path.read_text(encoding='utf-8'))
+    if isinstance(config, dict) and isinstance(config.get('path'), str):
+        config['path'] = str(Path(config['path']).resolve())
+    if config != dataset_config(folder, split, snapshot.get('class_name', settings.CLASS_NAME)):
         raise ValueError(f'Zmieniono konfigurację zbioru: {path}')
     for part, ids in split.items():
         if not ids:

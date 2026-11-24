@@ -1,4 +1,4 @@
-"""Kontakt świnia–paśnik na podstawie dwóch niezależnych detektorów."""
+"""Kontakt świnia–paśnik z paśnikiem ręcznym lub wykrywanym przez YOLO."""
 import csv
 import json
 import math
@@ -10,7 +10,11 @@ from .video import load_pig_model
 from .xai import detections
 
 
-def load_models(pig_weights, feeder_weights):
+def load_models(pig_weights, feeder_weights=None, feeder_source='model'):
+    if feeder_source == 'manual':
+        return (load_pig_model(pig_weights),)
+    if feeder_source != 'model':
+        raise ValueError('Wybierz źródło paśnika manual lub model.')
     from ultralytics import YOLO
 
     if not feeder_weights.is_file():
@@ -21,7 +25,7 @@ def load_models(pig_weights, feeder_weights):
     return load_pig_model(pig_weights), feeder
 
 
-def detect_objects(models, image, confidence):
+def detect_objects(models, image, confidence, *, manual=None):
     objects = []
     for model in models:
         result = model.predict(image, conf=confidence, save=False, verbose=False)[0]
@@ -29,6 +33,8 @@ def detect_objects(models, image, confidence):
         for index, (x1, y1, x2, y2, score, _) in enumerate(detections(result).tolist(), 1):
             boxes.append(dict(id=index, bbox=[x1, y1, x2, y2], confidence=score))
         objects.append(boxes)
+    if manual is not None:
+        objects.append(manual)
     return objects
 
 

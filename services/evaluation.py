@@ -65,9 +65,9 @@ def plot_comparison(image, matches, *, missed='pominięta świnia'):
         rgb = source.convert('RGB')
     fig, axes = plt.subplots(1, 2, figsize=(15, 7), layout='constrained')
     for ax, title, groups in [
-        (axes[0], f'Adnotacje · czerwony = {missed}', [('GT', 'limegreen'), ('FN', 'red')]),
-        (axes[1], 'Predykcje · zielony = trafienie, pomarańczowy = fałszywy alarm',
-         [('TP', 'limegreen'), ('FP', 'darkorange')]),
+        (axes[0], f'Adnotacje · niebieski = {missed}', [('GT', 'limegreen'), ('FN', 'deepskyblue')]),
+        (axes[1], 'Predykcje · zielony = trafienie, czerwony = błędna detekcja',
+         [('TP', 'limegreen'), ('FP', 'red')]),
     ]:
         ax.imshow(rgb)
         for group, color in groups:

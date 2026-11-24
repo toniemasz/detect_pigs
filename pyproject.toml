@@ -7,7 +7,7 @@ name = "detect-pigs"
 version = "0.1.0"
 description = "Lokalne nagrania, metadane i klatki do Ultralytics Platform"
 requires-python = ">=3.11,<3.14"
-dependencies = ["opencv-python>=4.9,<5", "PyYAML>=6,<7", "streamlit>=1.35,<2"]
+dependencies = ["opencv-python>=4.9,<5", "PyYAML>=6,<7", "streamlit>=1.66,<2"]
 
 [project.optional-dependencies]
 annotate = ["ultralytics==8.4.199", "matplotlib>=3.6", "filelock>=3"]

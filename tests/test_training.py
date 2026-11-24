@@ -226,29 +226,30 @@ def test_notebook_train_and_resume_use_saved_dataset(source, monkeypatch):
     import sys
     from unittest.mock import MagicMock
 
-    run = prepare(source)
+    run = source / 'results/training/experiment'
     source_model = source / 'weights.pt'
     source_model.write_bytes(b'fixture')
     model = MagicMock(task='detect', ckpt_path=source_model)
     api = MagicMock()
-    monkeypatch.setattr(training, 'version', lambda package: 'test-version')
     api.YOLO.return_value = model
     monkeypatch.setitem(sys.modules, 'ultralytics', api)
-    notebook = read(Path(__file__).resolve().parents[1] / 'pipelines/05_train_model.ipynb')
+    notebook = read(Path(__file__).resolve().parents[1] / 'pipelines/05_trening_zwykly.ipynb')
     code = {c['id']: ''.join(c['source']) for c in notebook['cells'] if c['cell_type'] == 'code'}
-    scope = {'Path': Path, 'new_training': training.new_training, 'training_lock': training.training_lock,
-             'verify_dataset': datasets.verify_dataset, 'load_resume_model': training.load_resume_model,
-             'MODEL': source_model, 'RUN': run, 'DEVICE': 'cpu', 'PARAMETERS': {'epochs': 2}}
-    exec(code['train'], scope)
+    scope = {}
+    exec(code['setup'], scope)
+    scope.update(NAME=run.name, SPLIT=SPLIT, MODEL=str(source_model), RUN=run, DEVICE='cpu',
+                 PARAMETERS={'epochs': 2}, RESUME=False)
+    exec(code['new'], scope)
     data = run / 'dataset/dataset.yaml'
     assert model.train.call_args.kwargs['data'] == str(data)
     assert model.train.call_args.kwargs['epochs'] == 2
     assert yaml.safe_load((run / 'model.yaml').read_text())['source_sha256'] == digest(source_model)
     with pytest.raises(FileExistsError):
-        exec(code['train'], scope)
+        exec(code['new'], scope)
     (run / 'weights').mkdir()
     (run / 'weights/last.pt').write_bytes(b'fixture')
     model.ckpt = {'optimizer': {}, 'epoch': 1, 'train_args': {'save_dir': str(run), 'data': str(data)}}
+    scope['RESUME'] = True
     exec(code['resume'], scope)
     model.train.assert_called_with(resume=True, data=str(data), device='cpu')
     model.ckpt['train_args']['save_dir'] = str(source / 'different_run')
@@ -307,3 +308,18 @@ def test_legacy_experiment_keeps_its_original_manifest(source):
     label_path.write_text('changed')
     with pytest.raises(ValueError, match='Zmieniono dane'):
         datasets.verify_dataset(run)
+
+
+def test_evaluation_cache_and_image_repair_are_temporary(source):
+    run = prepare(source)
+    original = run / 'dataset/images/val/rec_0002_F00000000.jpg'
+    before = digest(original)
+    data = datasets.verify_dataset(run)
+    with training.evaluation_dataset(data, 'val') as temporary:
+        val = Path(yaml.safe_load(temporary.read_text())['val'])
+        assert {p.name for p in val.iterdir()} == {p.name for p in original.parent.iterdir()}
+        (val / original.name).write_text('simulated repair')
+        (temporary.parent / 'labels/val.cache').write_text('temporary cache')
+    assert not temporary.parent.exists()
+    assert digest(original) == before
+    assert not (run / 'dataset/labels/val.cache').exists()

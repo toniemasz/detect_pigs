@@ -2,6 +2,69 @@
 
 Projekt przygotowuje lokalnie klatki do ręcznego oznaczania na [Ultralytics Platform](https://platform.ultralytics.com/home). Ten proces nie korzysta z FiftyOne ani Label Studio. Nie wymaga modelu i niczego sam nie wysyła.
 
+## Zbiory, trening i porównanie modeli
+
+Uruchom `python pipelines/podzial_danych_treningowych.py` (lub Run w PyCharm).
+Edytor kafelkowy wymaga Streamlit >= 1.66, dostępnego w środowisku projektu.
+
+Zapisane zbiory początkowe, wersja 1:
+
+| Zbiór | Nagrania train / val / test | Klatki łącznie |
+|---|---|---|
+| `jasne_v1` | 11 / 2 / 2 | 462 |
+| `mieszane_v1` | 15 / 4 / 4 | 618 |
+| `ciemne_test_v1` | 0 / 0 / 2 | 45 |
+
+Jasny test to `rec_0019`, `rec_0023`; ciemny test to `rec_0020`, `rec_0024`.
+Wspólny ciemny test jest wyłączony z obu treningów i ich walidacji. Słabe
+światło rozpoznajemy po wpisie „Słabe oświetlenie” w opisie metadanych.
+Nagrania `rec_0006`, `rec_0030`, `rec_0031` nie miały gotowych etykiet przy
+utworzeniu tych wersji, więc pozostały poza nimi.
+
+Na stronie wybierz zbiór i wersję. Przeciągaj kafelki między kolumnami.
+Razem przenoszą się nagrania tego samego kojca już należące do zbioru.
+Zmiany dotyczą szkicu. Kliknij **Przejrzyj zmiany przed zapisem**, sprawdź
+listę przeniesień, zaznacz potwierdzenie i dopiero zapisz nową wersję.
+Przycisk odświeżania odrzuca szkic. Nie ma ponownego losowania całości.
+Propozycja dodania nagrań dotyczy tylko wskazanych nowych nagrań.
+
+Cele procentowe są osobne dla każdego zbioru. Kolory pokazują odchylenie:
+zielony do 5 punktów procentowych, pomarańczowy do 10, czerwony powyżej 10.
+Zmiana celu nie przenosi nagrań. Zbiór wyłącznie testowy ma cel 0/0/100.
+
+Przypisania, cele i zamrożone etykiety są zapisywane w
+`data/metadata/datasets.json`. Każdy zapis tworzy kolejną wersję i kopię
+poprzedniego katalogu w `data/backups/`. Stare wersje zachowują listę klatek
+i treść etykiet; pliki obrazów pozostają w ekstrakcji i są sprawdzane sumą
+kontrolną. Po dodaniu lub poprawieniu anotacji zapisz nową wersję zbioru.
+Historyczne `dataset_split` w rejestrze nagrań oraz `configs/split.yaml`
+nie sterują już treningiem. Nie usunięto ich ani dawnych wyników.
+
+W `05_trening_zwykly.ipynb` wybierz `DATASET_NAME`, `DATASET_VERSION` oraz
+nową nazwę treningu `NAME`. Dla porównania jasne/mieszane zachowaj model
+startowy i ustawienia. Wznowienie używa danych zapisanych w eksperymencie.
+`05_pig_train.ipynb` pozostaje osobnym wariantem walidacji krzyżowej po kojcach.
+
+W `06_pig_evaluate.ipynb` wybierz niezależnie `NAME` modelu, `DATASET_NAME`,
+`DATASET_VERSION` i `SPLIT`. Na przykład model `detekcja_01` możesz ocenić na
+`ciemne_test_v1`, wersja 1, `test`, a później zmienić tylko nazwę modelu.
+Ocena odrzuca nakładanie się nagrań lub kojców z treningiem modelu;
+dla testu sprawdza również jego walidację. Notebook 07 wykonuje predykcje
+na zapisanych klatkach zbioru; dawne narzędzie pojedynczego filmu lub zdjęcia
+pozostaje dostępne przez `RUN_SINGLE_INPUT`.
+
+Po zapisaniu wyniku pojawi się on na stronie: **Zbiór → Eksperymenty**.
+Widok korzysta z istniejącego rejestru eksperymentów, uwzględnia wersję
+zbioru i wyniku. Nie przepisuje starych metryk na nowy zbiór. Porównanie
+modeli wymaga wykonania nowych ocen na tej samej wersji i części zbioru.
+Notebook `13_experiments.ipynb` ma dodatkowy filtr nazwy zbioru.
+
+Notebooki paśnika korzystają z tych samych nazwanych zbiorów, ale wymagają
+uzupełnienia etykiet paśnika i zapisania nowej wersji. Przy eating wybierz
+nazwany zbiór w notebooku przygotowania przypadków. Trening korzysta
+z wyeksportowanego manifestu; `TEST_DATASET` w ocenie pozwala wskazać
+osobny eksport do testowania, z zachowaniem progów dobranych na walidacji.
+
 ## 1. Uruchom interfejs przez Pythona
 
 W PyCharm wybierz interpreter `.venv/bin/python` projektu `detect_pigs`. Przy pierwszym przygotowaniu środowiska zainstaluj zależności z katalogu projektu:

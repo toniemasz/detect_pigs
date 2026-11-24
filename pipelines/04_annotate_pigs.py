@@ -1,5 +1,7 @@
 """Wybierz nagranie i model YOLO, aby opisać klatki bez adnotacji świń."""
 import tkinter as tk
+import argparse
+import json
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
 
@@ -10,7 +12,8 @@ from matplotlib.widgets import RectangleSelector
 
 from configs import settings
 from services.exports import completed_recordings
-from services.pig_review import Box, MIN_CONFIDENCE, PigReview, read_photo, unannotated_frames
+from services.pig_review import Box, MIN_CONFIDENCE, PigReview, mark_reviewed, read_photo, unannotated_frames
+from services.io import digest
 from services.recordings import read_registry
 from services.video import load_pig_model
 
@@ -36,9 +39,13 @@ class RecordingDialog(simpledialog.Dialog):
 
 
 class ReviewWindow:
-    def __init__(self, root, model, images):
+    def __init__(self, root, model, images, *, audit_path=None):
         self.root = root
         self.model = model
+        self.audit_path = audit_path
+        self.audit = json.loads(audit_path.read_text()) if audit_path else None
+        self.audit_entries = ({settings.ROOT / row['image']: row for row in self.audit['entries']}
+                              if self.audit else {})
         self.hashes = images
         self.paths = list(images)
         self.reviews = {}
@@ -62,8 +69,11 @@ class ReviewWindow:
         self.canvas.mpl_connect('button_press_event', self.pick)
         ttk.Label(side, text='Ramki świń').pack(anchor='w')
         self.hide_accepted = tk.BooleanVar(value=False)
-        ttk.Checkbutton(side, text='Ukryj zaakceptowane', variable=self.hide_accepted,
-                        command=self.render).pack(anchor='w')
+        if self.audit is None:
+            ttk.Checkbutton(side, text='Ukryj zaakceptowane', variable=self.hide_accepted,
+                            command=self.render).pack(anchor='w')
+        else:
+            ttk.Label(side, text='Zielone: oznaczenia\nNiebieskie: propozycje\nŻółta: wybrana ramka').pack(anchor='w')
         self.listbox = tk.Listbox(side, width=28, exportselection=False)
         self.listbox.pack(fill='both', expand=True)
         self.listbox.bind('<<ListboxSelect>>', self.list_select)
@@ -74,10 +84,11 @@ class ReviewWindow:
 
         footer = ttk.Frame(root, padding=6)
         footer.pack(fill='x')
-        self.confidence = tk.DoubleVar(value=.25)
-        tk.Scale(footer, label='Confidence', from_=MIN_CONFIDENCE, to=1, resolution=.01,
-                 orient='horizontal', length=185, variable=self.confidence,
-                 command=lambda _: self.finish_edit()).pack(side='left')
+        self.confidence = tk.DoubleVar(value=self.audit['confidence'] if self.audit else .25)
+        if self.audit is None:
+            tk.Scale(footer, label='Confidence', from_=MIN_CONFIDENCE, to=1, resolution=.01,
+                     orient='horizontal', length=185, variable=self.confidence,
+                     command=lambda _: self.finish_edit()).pack(side='left')
         for label, command in [('← Poprzednie', lambda: self.navigate(-1)),
                                ('Następne →', lambda: self.navigate(1)),
                                ('Zapisz zdjęcie [S]', self.save)]:
@@ -99,7 +110,15 @@ class ReviewWindow:
             self.root.config(cursor='watch')
             self.root.update_idletasks()
             try:
-                self.reviews[path] = PigReview(path, self.hashes[path], self.model, photo)
+                proposals = None
+                if self.audit:
+                    entry = self.audit_entries[path]
+                    label = path.parent / 'labels' / path.with_suffix('.txt').name
+                    if digest(label) != entry['label_sha256']:
+                        raise ValueError(f'{path.name}: oznaczenia zmieniły się od skanowania. '
+                                         'Przygotuj nową kolejkę, aby nie dodać powtórzonych ramek.')
+                    proposals = entry['proposals']
+                self.reviews[path] = PigReview(path, self.hashes[path], self.model, photo, proposals=proposals)
             finally:
                 self.root.config(cursor='')
         self.stop_editing()
@@ -152,6 +171,9 @@ class ReviewWindow:
             self.patches.append(patch)
         self.heading.config(text=f'{self.index + 1}/{len(self.paths)}   {self.review.image.name}'
                                  f'   ·   Do weryfikacji: {len(pending)}')
+        if self.audit:
+            entry = self.audit_entries[self.review.image]
+            self.heading.config(text=self.heading.cget('text') + f"   ·   Model: {Path(entry['model']).parents[1].name}")
         if self.mode == 'edit':
             hint = 'Przeciągnij wnętrze ramki lub uchwyt na krawędzi. Enter zatwierdza ramkę.'
         elif self.mode == 'add':
@@ -255,6 +277,8 @@ class ReviewWindow:
                 default='no', parent=self.root):
             return
         warning = self.review.save(confidence, replace_existing=replacing, confirm_empty=not content)
+        if self.audit_path:
+            mark_reviewed(self.audit_path, self.review.image, self.review.label)
         if warning:
             messagebox.showwarning('Zdjęcie zapisane · uwagi importera', warning, parent=self.root)
         self.finish_edit()
@@ -270,9 +294,25 @@ class ReviewWindow:
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--audit', type=Path, help='Kolejka brakujących oznaczeń przygotowana w 06_02.')
+    args = parser.parse_args()
     root = tk.Tk()
     root.withdraw()
     try:
+        if args.audit:
+            audit = json.loads(args.audit.read_text())
+            images = {settings.ROOT / row['image']: row['image_sha256']
+                      for row in audit['entries'] if row['status'] == 'pending'}
+            if not images:
+                messagebox.showinfo('Przegląd zakończony', 'Brak zdjęć oczekujących na przegląd.', parent=root)
+                return
+            root.report_callback_exception = lambda kind, error, tb: messagebox.showerror(
+                'Błąd weryfikacji', str(error), parent=root)
+            ReviewWindow(root, None, images, audit_path=args.audit)
+            root.deiconify()
+            root.mainloop()
+            return
         ids = completed_recordings()
         if not ids:
             messagebox.showinfo('Wybór nagrania', 'Brak nagrań z ukończoną ekstrakcją klatek.', parent=root)

@@ -1,5 +1,22 @@
 # Pipeline'y
 
+## Przegląd brakujących oznaczeń — 06_02
+
+`pipelines/06_02_pig_annotation_review.ipynb` przygotowuje modele CV według kojca
+i kolejkę zdjęć z detekcjami bez pasującej anotacji. Każdy kojec train/val jest
+sprawdzany modelem, który nie trenował na nim; test korzysta z oddzielnie wybranego
+modelu z kontrolą rozłączności kojców. Notebook nie zmienia stałych przydziałów.
+
+Ostatnia komórka otwiera istniejący edytor `04_annotate_pigs.py` z kolejką.
+Widać wszystkie oznaczenia i nowe propozycje. Enter akceptuje ramkę, E pozwala
+zmienić jej rozmiar i pozycję, D odrzuca, A dodaje ręcznie, Z cofa, S zapisuje
+całe zdjęcie. Postęp jest przechowywany w `results/annotation_review/*.json`;
+ponowne otwarcie pomija zapisane zdjęcia. Nowa analiza wymaga nowej nazwy kolejki.
+
+Po korekcie etykiet zapisz nową wersję zbioru na stronie podziału danych, bez
+przesuwania nagrań. Dotychczasowe wersje zachowują poprzednie etykiety.
+Propozycje wymagają oceny człowieka; brak propozycji nie oznacza braku pominięć.
+
 Każdy numerowany plik to krótki przykład wywołania funkcji. Można edytować go
 bezpośrednio i uruchamiać w PyCharm lub importować funkcje z `pipelines`.
 Parametry katalogów i nazwy zbiorów są w `configs/settings.py`.
@@ -174,3 +191,32 @@ Opcja `check_content_duplicates=True` odczytuje zawartość wszystkich źródło
 JPEG i wykrywa identyczne pliki SHA-256. Jest wyłączona domyślnie, żeby oszczędzać I/O.
 Powtarzające się obrazy mogą być naturalne przy nieruchomej scenie; wymagają oceny.
 Raport nie otwiera GUI ani nie łączy się z Label Studio; najpierw uruchom synchronizację.
+
+## Etapy 05–13 · zapisywanie wybranych eksperymentów
+
+W notebookach predykcji, śledzenia i oceny ustaw `SAVE_MODE`. Tryb `ask` pokazuje wynik i pyta o zapis. Po odpowiedzi `tak` możesz zmienić proponowaną nazwę oraz grupy plików. Enter przyjmie ustawienia `EXPERIMENT_NAME` i `KEEP`. Tryb `save` korzysta z tych ustawień bez pytania przy wolnej nazwie. Tryb `none` kończy pracę na podglądzie. Filmy są przetwarzane klatka po klatce, a katalog roboczy jest sprzątany także po odmowie lub wyjątku.
+
+- `tables` zapisuje tabele, w tym pliki kontaktu potrzebne etapowi 11.
+- `metrics` zapisuje metryki w karcie oraz raporty metryk wytworzone przez etap. W ocenie eating obejmuje również `validation.json` z progami do predykcji.
+- `images` zapisuje dostępne wykresy i oznaczone zdjęcia. `video` zapisuje gotowy MP4 w etapach 07, 08 i 09.
+- `KEEP = []` zapisuje samą kartę. `NOTE` służy do opisania celu lub obserwacji.
+
+Każdy zapis publikuje `experiment.json` i wskazuje aktywną wersję w `results/experiments/index.json`. Wybierz własną nazwę, np. `contact_manual_01`. Przy konflikcie możesz podać inną, anulować lub zastąpić wynik po obejrzeniu listy plików i wpisaniu nazwy. Poprzednia wersja pozostaje dostępna w historii. Dodatkowa kopia aktywnego dotąd wyniku znajduje się w katalogu `previous` obok nowego `result`.
+
+**Trening.** Katalog treningu zawiera checkpointy, historię i dane do wznowienia. `SAVE_MODE` steruje dodatkową kartą. W notebookach 05 oddzielne ustawienie `EVAL_MODE` steruje zapisem ewaluacji. W treningu wielowariantowym możesz edytować nazwy poszczególnych kart w słowniku `CARD_NAMES`. Arkusze ręcznej oceny i zatwierdzone zbiory danych mają dotychczasowe lokalizacje.
+
+**Kontakt i eating.** W etapie 10 wybierz `FEEDER_SOURCE = 'manual'` lub `'model'`. Domyślne parametry to metoda B i próg 0,05. Tryb ręczny zakłada nieruchomy kadr w analizowanym przedziale. Dla zdjęć używaj oryginalnych JPG z ekstrakcji. Dla filmu podaj ID z rejestru. Ramki są sprawdzane względem potwierdzonych adnotacji tego nagrania. Indywidualne poprawki obowiązują na oznaczonych klatkach. Dla pozostałych używany jest zweryfikowany wzorzec. Podgląd zdjęcia używa pikseli ROI, a wyniki z filmu pikseli całego kadru. Zmiana ujęcia wewnątrz filmu wymaga osobnej weryfikacji.
+
+Aby użyć kontaktów w `11_eating_dataset.ipynb`, zapisz grupę `tables` i ustaw np. `CONTACT_RUNS = [experiment_path('contact_manual_01')]`. Możesz też wskazać historyczny folder z `contacts.json` i `parameters.json`. Dla całego zbioru wybierz spójne ustawienia kontaktu. Predykcja eating odczytuje źródło paśnika z manifestu zbioru. Starsze manifesty etapu 10 opisują przebiegi z Feeder YOLO.
+
+**Przeglądanie.** Otwórz `13_experiments.ipynb`. Filtry dotyczą aktywnych wersji. `NAME` oraz opcjonalny numer `VERSION` otwierają kartę, pliki i historię. `COMPARE` przyjmuje nazwy zgodnych eksperymentów. Notatki i przywrócenie wersji zapisują się w indeksie. W sekcji importu najpierw obejrzyj tabelę wykrytych źródeł, potem wpisz wybrane ścieżki i nazwy w `IMPORT`. Data rejestracji importu jest oddzielona od daty oryginalnego przebiegu. Brakujące informacje w JSON mają wartość `null`.
+
+## Podział danych do treningu
+
+Uruchom `python pipelines/podzial_danych_treningowych.py`. Strona zarządza
+nazwanymi wersjami zbiorów w `data/metadata/datasets.json`. Przeciąganie
+kafelków zmienia szkic; zapis wymaga przejrzenia zmian i potwierdzenia.
+Wybierz nazwę i wersję zbioru w notebooku. Ocena pozwala niezależnie wybrać
+model i zbiór. Zapisane wyniki pojawiają się w zakładce Eksperymenty zbioru.
+Walidacja krzyżowa pozostaje osobnym wariantem w `05_pig_train.ipynb`.
+Szczegóły: [README](../README.md#zbiory-trening-i-porównanie-modeli).

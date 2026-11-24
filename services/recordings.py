@@ -14,12 +14,21 @@ VIDEO_SUFFIXES = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm"}
 
 TEXT_FIELDS = ('recording_date', 'farm', 'building', 'pen', 'camera',
                'camera_position', 'recording_type', 'description')
+CUSTOM_FIELD_PREFIX = 'custom:'
 TECH_FIELDS = ('frame_rate', 'total_frame_count', 'frame_width', 'frame_height',
                'duration', 'size_bytes')
 
 
 def registry_path():
     return settings.DATA / 'metadata/recordings.json'
+
+
+def custom_column_labels(records):
+    return {
+        field: field.removeprefix(CUSTOM_FIELD_PREFIX)
+        for row in records.values()
+        for field in row if field.startswith(CUSTOM_FIELD_PREFIX)
+    }
 
 
 def canonical_id(value):
@@ -39,6 +48,8 @@ def validate_registry(records):
         if canonical_id(alias) != ident or alias in aliases:
             raise ValueError(f'Konflikt aliasu: {alias}')
         aliases.add(alias)
+        if row.get('dataset_split') not in (None, 'train', 'val', 'test'):
+            raise ValueError(f'{ident}: dataset_split musi być train, val, test lub null')
         count = row.get('pig_count')
         if count is not None and (type(count) is not int or count < 0):
             raise ValueError(f'{ident}: pig_count musi być całkowite >= 0 lub null')
@@ -172,6 +183,7 @@ def discover_recordings():
     """Wykryj pliki po nazwie i atrybutach, bez otwierania nagrań."""
     records = read_registry() if registry_path().exists() or (settings.DATA / 'recordings.json').exists() else {}
     updated = copy.deepcopy(records)
+    text_fields = (*TEXT_FIELDS, *custom_column_labels(records))
     folder = video_folder()
     known_paths = {str(absolute(r['filepath'])).casefold() for r in records.values() if r.get('filepath')}
     known = {file_identity(r['filepath']) for r in records.values() if r.get('filepath')}
@@ -194,7 +206,7 @@ def discover_recordings():
             continue
         number = max((int(k.split('_')[1]) for k in updated), default=0) + 1
         ident = f'rec_{number:04d}'
-        updated[ident] = {**dict.fromkeys(TEXT_FIELDS), 'recording_id': ident,
+        updated[ident] = {**dict.fromkeys(text_fields), 'recording_id': ident,
                           'filepath': str(path.absolute()), 'pig_count': None,
                           'sha256': None, 'metadata': {'size_bytes': signature['size_bytes']},
                           'source_signature': signature,
@@ -217,7 +229,7 @@ def update_metadata(ident, values, pig_count, *, expected):
     ident = canonical_id(ident)
     if ident not in expected:
         raise ValueError(f'Nieznane nagranie: {ident}')
-    if set(values) - set(TEXT_FIELDS):
+    if set(values) - set(TEXT_FIELDS) - custom_column_labels(expected).keys():
         raise ValueError('Do edycji podaj wyłącznie pola opisowe nagrania.')
     text = pig_count.strip()
     if text and (not text.isascii() or not text.isdigit()):

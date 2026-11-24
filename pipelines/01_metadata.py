@@ -11,8 +11,11 @@ def render_metadata():
     import streamlit as st
 
     from configs import settings
+    from services.datasets import dataset_catalog
     from services.recordings import (
+        CUSTOM_FIELD_PREFIX,
         TEXT_FIELDS,
+        custom_column_labels,
         discover_recordings,
         missing_fields,
         read_registry,
@@ -135,7 +138,14 @@ def render_metadata():
                 + ', '.join(missing_sources)
             )
 
+        memberships = {}
+        for name, versions in dataset_catalog().items():
+            for part, ids in versions[-1]['recordings'].items():
+                for ident in ids:
+                    memberships.setdefault(ident, []).append(f'{name}: {part}')
         original = st.session_state.registry_snapshot
+        custom_columns = custom_column_labels(original)
+        text_labels = {**LABELS, **custom_columns}
 
         incomplete = {
             ident
@@ -190,10 +200,12 @@ def render_metadata():
                     else 'Uzupełnione'
                 ),
                 **{
-                    LABELS[field]: row.get(field)
+                    field: row.get(field)
                     for field in TEXT_FIELDS
                 },
-                'Liczba świń': row.get('pig_count'),
+                'pig_count': row.get('pig_count'),
+                'Zbiory': ', '.join(memberships.get(ident, [])),
+                **{field: row.get(field) for field in custom_columns},
                 'Brakujące pola': ', '.join(
                     LABELS.get(field, 'Liczba świń')
                     for field in missing
@@ -206,13 +218,88 @@ def render_metadata():
             ) and query in str(item).casefold():
                 rows.append(item)
 
-        st.dataframe(rows, width='stretch')
+        if not original:
+            st.info('Wczytaj nagrania, aby uzupełnić tabelę metadanych.')
+            return
+
+        st.caption(
+            'Kliknij dwukrotnie komórkę, aby poprawić wartość. '
+            'Możesz zmienić kilka nagrań. Zapisz zmiany przed zmianą filtra.'
+        )
+        table_key = f'metadata_table_{st.session_state.editor_version}_{group}_{query}'
+        with st.form('metadata_table_form'):
+            if rows:
+                st.data_editor(
+                    rows,
+                    key=table_key,
+                    width='stretch',
+                    hide_index=True,
+                    disabled=['ID', 'Plik', 'Status', 'Brakujące pola', 'Zbiory'],
+                    column_config={
+                        **{
+                            field: st.column_config.TextColumn(label)
+                            for field, label in text_labels.items()
+                        },
+                        'pig_count': st.column_config.NumberColumn(
+                            'Liczba świń', min_value=0, step=1, format='%d',
+                        ),
+                    },
+                )
+            else:
+                st.info('Brak nagrań pasujących do wybranych filtrów.')
+            save_table = st.form_submit_button('Zapisz zmiany w tabeli', disabled=not rows)
+            with st.expander('Dodaj kolumnę'):
+                column_name = st.text_input(
+                    'Nazwa nowej kolumny tekstowej',
+                    key=f'column_name_{st.session_state.editor_version}',
+                ).strip()
+                add_column = st.form_submit_button('Dodaj kolumnę')
+
+        if save_table or add_column:
+            if add_column:
+                labels = [*text_labels.values(), 'ID', 'Plik', 'Status', 'Liczba świń', 'Brakujące pola', 'Zbiory']
+                if not column_name:
+                    st.error('Podaj nazwę nowej kolumny.')
+                    return
+                if column_name.casefold() in {label.casefold() for label in labels}:
+                    st.error('Kolumna o tej nazwie już istnieje.')
+                    return
+
+            updated = original.copy()
+            changed_ids = []
+            edited_rows = st.session_state[table_key]['edited_rows'] if rows else {}
+            for index, edits in edited_rows.items():
+                ident = rows[index]['ID']
+                changes = {}
+                for field, value in edits.items():
+                    if field in text_labels:
+                        value = (value or '').strip() or None
+                    elif field != 'pig_count':
+                        continue
+                    if value != original[ident].get(field):
+                        changes[field] = value
+                if changes:
+                    updated[ident] = {**original[ident], **changes}
+                    changed_ids.append(ident)
+
+            if add_column:
+                field = CUSTOM_FIELD_PREFIX + column_name
+                updated = {ident: {**row, field: None} for ident, row in updated.items()}
+
+            if changed_ids or add_column:
+                write_registry(updated, expected=original)
+                st.session_state.registry_snapshot = updated
+                st.session_state.suppressed_suggestions.update(changed_ids)
+                st.session_state.editor_version += 1
+                st.session_state.notice = (
+                    f'Dodano kolumnę „{column_name}”.' if add_column
+                    else f'Zapisano zmiany w nagraniach: {len(changed_ids)}.'
+                )
+                st.rerun()
+            else:
+                st.info('Brak zmian do zapisania.')
 
         if not rows:
-            st.info(
-                'Brak nagrań w wybranej grupie '
-                'lub pasujących do wyszukiwania.'
-            )
             return
 
         ident = st.selectbox(
@@ -331,7 +418,7 @@ def render_metadata():
             st.json({
                 key: value
                 for key, value in row.items()
-                if key not in TEXT_FIELDS
+                if key not in text_labels
             })
 
         with st.expander('Usuwanie danych'):
@@ -381,7 +468,7 @@ def render_metadata():
                         ident,
                         {
                             field: ''
-                            for field in TEXT_FIELDS
+                            for field in text_labels
                         },
                         '',
                         expected=original,
