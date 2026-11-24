@@ -18,7 +18,7 @@ def video_folder():
     folder = settings.DATA / 'videos'
     if folder.is_symlink() and folder.resolve() == settings.CLOUD_VIDEOS:
         if not settings.CLOUD_VIDEOS.is_mount():
-            raise FileNotFoundError('Filmy w chmurze są odłączone. Uruchom pipelines/00_connect_onedrive.py.')
+            raise FileNotFoundError('Filmy w chmurze są odłączone. Przywróć dostęp do źródeł wskazanych przez data/videos.')
     if folder.is_symlink() and not folder.is_dir():
         raise FileNotFoundError(f'Folder filmów jest niedostępny: {folder.resolve()}')
     return folder

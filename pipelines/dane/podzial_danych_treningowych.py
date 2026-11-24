@@ -1,4 +1,4 @@
-"""Nazwane, wersjonowane zbiory. Run w PyCharm lub python pipelines/podzial_danych_treningowych.py."""
+"""Nazwane, wersjonowane zbiory. Run w PyCharm lub python pipelines/dane/podzial_danych_treningowych.py."""
 
 
 BOARD_CSS = """
@@ -251,7 +251,7 @@ if __name__ == '__main__':
     import subprocess
     import sys
 
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
     if importlib.util.find_spec('streamlit') is None:
         raise SystemExit('Brak Streamlit. W katalogu projektu uruchom: python -m pip install -e .')
     from streamlit.runtime.scriptrunner import get_script_run_ctx

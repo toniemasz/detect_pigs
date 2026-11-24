@@ -1,7 +1,7 @@
 
 """Etap 1: wykryj filmy i uzupełnij metadane w Streamlit.
 
-Uruchom Run w PyCharm albo: python pipelines/01_metadata.py.
+Uruchom Run w PyCharm albo: python pipelines/dane/01_metadata.py.
 """
 
 

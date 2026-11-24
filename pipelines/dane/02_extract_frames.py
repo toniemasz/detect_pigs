@@ -1,6 +1,6 @@
 """Etap 2: wybór nagrań, ekstrakcja i podgląd klatek w Streamlit.
 
-Uruchom Run w PyCharm albo: python pipelines/02_extract_frames.py.
+Uruchom Run w PyCharm albo: python pipelines/dane/02_extract_frames.py.
 """
 import json
 from concurrent.futures import ThreadPoolExecutor
@@ -214,7 +214,7 @@ def render_extraction():
 
     import streamlit as st
 
-    from pipelines.import_dialog import render_import
+    from pipelines.anotacje.import_dialog import render_import
 
     st.set_page_config(page_title='Nagrania i oznaczenia', layout='wide')
     st.title('Nagrania i oznaczenia')
@@ -238,7 +238,7 @@ def render_extraction():
     with import_tab:
         render_import()
     with export_tab:
-        import_module('pipelines.03_export_ultralytics').render_export(records)
+        import_module('pipelines.anotacje.03_export_ultralytics').render_export(records)
     with extract_tab:
         eligible = [ident for ident in records if statuses[ident] == 'Gotowe do ekstrakcji']
         st.caption(f'Gotowe do ekstrakcji: {len(eligible)} z {len(records)} nagrań.')
@@ -282,7 +282,7 @@ def render_extraction():
 
 if __name__ == '__main__':
     if sys.argv[1:2] == ['--select-roi']:
-        from pipelines.roi import select_video_roi
+        from pipelines.dane.roi import select_video_roi
 
         try:
             selection = select_video_roi(Path(sys.argv[2]), sys.argv[3])

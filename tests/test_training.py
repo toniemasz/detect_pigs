@@ -233,7 +233,7 @@ def test_notebook_train_and_resume_use_saved_dataset(source, monkeypatch):
     api = MagicMock()
     api.YOLO.return_value = model
     monkeypatch.setitem(sys.modules, 'ultralytics', api)
-    notebook = read(Path(__file__).resolve().parents[1] / 'pipelines/05_trening_zwykly.ipynb')
+    notebook = read(Path(__file__).resolve().parents[1] / 'pipelines/detekcja_swin/05_trening_zwykly.ipynb')
     code = {c['id']: ''.join(c['source']) for c in notebook['cells'] if c['cell_type'] == 'code'}
     scope = {}
     exec(code['setup'], scope)

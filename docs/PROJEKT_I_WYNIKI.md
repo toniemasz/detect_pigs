@@ -12,33 +12,32 @@ Są tu trzy odrębne pytania badawcze. **Gdzie jest świnia lub paśnik?** Ocen�
 
 ### Pliki uruchamiane przez użytkownika
 
-W tabeli podano nazwy z bieżącego katalogu `pipelines/`.
+W tabeli podano aktualne ścieżki względem `pipelines/`. Przeniesienie kodu nie zmienia historycznych wyników opisanych poniżej.
 
 | Plik | Co robi i gdzie trafia wynik |
 |---|---|
-| `01_metadata.py` | Formularz Streamlit do wykrywania nagrań, przeglądania braków i edycji metadanych. Rejestr zapisuje się w `data/metadata/recordings.json`. |
-| `02_extract_frames.py` | Panel ekstrakcji, podglądu, eksportu i importu. Pobiera nagranie do pliku tymczasowego, pozwala wybrać obszar zainteresowania (ROI) i odstęp czasowy. Klatki, ich opisy i manifest ekstrakcji trafiają do `data/frames/<ID>/`. |
-| `roi.py` | Interaktywny wybór całego obrazu, prostokąta lub wielokąta. ROI decyduje, jaki fragment obrazu trafia do zbioru. |
-| `03_export_ultralytics.py` | Obsługuje kartę eksportu klatek do oznaczenia. Paczka obrazów i lokalny manifest wiążący obrazy z ekstrakcją trafiają do `data/exports/`. |
-| `04_import_ultralytics.py`, `import_dialog.py` | Pierwszy otwiera wspólny panel. Drugi obsługuje wybór pliku z oznaczeniami, potwierdzenie przeglądu i raport importu. |
-| `04_annotate_pigs.py` | Lokalny edytor ramek świń. Człowiek przegląda propozycje detektora, dodaje lub poprawia ramki i zatwierdza wynik. Można zatwierdzić klatkę bez świń. |
-| `04_annotate_feeder.py` | Na klatkach z zatwierdzonymi świniami człowiek wskazuje od zera do dwóch stref pobierania pokarmu. Zapis w `feeder/labels/` zachowuje świnie jako klasę 0 i dodaje paśniki jako klasę 1. |
-| `prepare_dataset.py` | Wejście z terminala do przygotowania zbioru YOLO według wybranej nazwy i wersji w `data/metadata/datasets.json`. Podział edytuje strona `podzial_danych_treningowych.py`. |
-| `05_trening_zwykly.ipynb` | Trenuje detektor świń na jednym podziale. Zawiera ustawienia modelu, przygotowanie eksperymentu, trening i wznowienie. |
-| `05_pig_train.ipynb` | W obecnej konfiguracji przeprowadza walidację krzyżową według kojca. W każdej iteracji pozostawia jeden kojec do walidacji. Osobno rezerwuje `rec_0002` jako test. |
-| `06_pig_evaluate.ipynb` | Wczytuje `best.pt`, ocenia wybrany zbiór, pokazuje metryki detekcji i zapisuje zestawienie do `results/training/historia_ocen.csv`. |
-| `07_pig_predict.ipynb` | Predykcja na zdjęciu lub fragmencie nagrania. Pokazuje ramki, a oznaczony film zapisuje w `results/predictions/`. |
-| `08_pig_track.ipynb` | Łączy detekcje świń między klatkami za pomocą ByteTrack. Film z identyfikatorami trajektorii zapisuje w `results/tracking/`. |
-| `09_feeder_train.ipynb` | Przygotowuje eksport samych paśników, mapując źródłowe `Feeder=1` na treningowe `feeder=0`. Zapisana klatka bez paśnika jest przykładem negatywnym. Klatka bez zweryfikowanego pliku feeder zostaje pominięta. Obsługuje samo przygotowanie danych oraz trening. |
-| `09_feeder_evaluate.ipynb` | Ocenia detektor paśnika, podaje precision, recall i mAP, zestawia TP/FP/FN według nagrania i pokazuje przykłady błędów. |
-| `09_feeder_predict.ipynb` | Wykrywa strefę pobierania pokarmu na zdjęciu lub filmie. Zapisuje wizualizację i detekcje CSV/JSON w katalogu wyników etapu 09. |
-| `10_pig_feeder_contact.ipynb` | Uruchamia oba detektory. Metoda A uznaje także dotknięcie krawędzi lub narożnika. Metoda B dzieli pole przecięcia przez pole ramki świni. Wybiera jeden paśnik według największego pokrycia. Zapisuje geometrię, pewność detekcji i decyzję do CSV/JSON. Identyfikatory dotyczą jednej klatki. |
-| `10_pig_feeder_evaluate.ipynb` | Przygotowuje arkusz ręcznych decyzji, wyświetla ponumerowane świnie i porównuje A oraz B przy progach 1, 5, 10, 15 i 20%. Precision, recall i F1 liczy tylko na kompletnie ocenionych klatkach. |
-| `11_eating_dataset.ipynb` | Pobiera dodatnie przypadki kontaktu z etapu 10. Człowiek oznacza każdą świnię jako `eating`, `not_eating` lub `unknown`. Powstają dwa zbiory: wycinek świni oraz świnia z fragmentem przypisanego paśnika i obrysem celu. Oba mają identyczne przypadki, klasy i podział. |
-| `11_eating_train.ipynb` | Trenuje niezależny klasyfikator YOLO dla każdego wariantu wycinka. Każdy model ma własne wagi i historię. |
-| `11_eating_evaluate.ipynb` | Dobiera próg pewności osobno na walidacji każdego klasyfikatora, następnie ocenia go na teście. Zapisuje m.in. macro F1, macierz pomyłek, odsetek odpowiedzi powyżej progu i ich poprawność. |
-| `11_eating_predict.ipynb` | Klasyfikuje świnie przy paśnikach na zdjęciach, pokazuje decyzje obu modeli i zapisuje CSV/JSON. Rozróżnia jawną klasę `unknown` i odrzucenie z powodu niskiej pewności. |
-| `../xai_analysis.ipynb` | Analizuje konkretną detekcję świni. Pokazuje mapy EigenCAM i zmianę odpowiedzi modelu po zasłonięciu części obrazu. |
+| `dane/01_metadata.py` | Formularz Streamlit do wykrywania nagrań, przeglądania braków i edycji metadanych. Rejestr zapisuje się w `data/metadata/recordings.json`. |
+| `dane/02_extract_frames.py` | Panel ekstrakcji, podglądu, eksportu i importu. Pobiera nagranie do pliku tymczasowego, pozwala wybrać obszar zainteresowania (ROI) i odstęp czasowy. Klatki, ich opisy i manifest ekstrakcji trafiają do `data/frames/<ID>/`. |
+| `dane/roi.py` | Interaktywny wybór całego obrazu, prostokąta lub wielokąta. ROI decyduje, jaki fragment obrazu trafia do zbioru. |
+| `anotacje/03_export_ultralytics.py` | Obsługuje kartę eksportu klatek do oznaczenia. Paczka obrazów i lokalny manifest wiążący obrazy z ekstrakcją trafiają do `data/exports/`. |
+| `anotacje/04_import_ultralytics.py`, `anotacje/import_dialog.py` | Pierwszy otwiera wspólny panel. Drugi obsługuje wybór pliku z oznaczeniami, potwierdzenie przeglądu i raport importu. |
+| `anotacje/04_annotate_pigs.py` | Lokalny edytor ramek świń. Człowiek przegląda propozycje detektora, dodaje lub poprawia ramki i zatwierdza wynik. Można zatwierdzić klatkę bez świń. |
+| `anotacje/04_annotate_feeder.py` | Na klatkach z zatwierdzonymi świniami człowiek wskazuje od zera do dwóch stref pobierania pokarmu. Zapis w `feeder/labels/` zachowuje świnie jako klasę 0 i dodaje paśniki jako klasę 1. |
+| `dane/prepare_dataset.py` | Wejście z terminala do przygotowania zbioru YOLO według wybranej nazwy i wersji w `data/metadata/datasets.json`. Podział edytuje strona `dane/podzial_danych_treningowych.py`. |
+| `detekcja_swin/05_trening_zwykly.ipynb` | Trenuje detektor świń na jednym podziale. Zawiera ustawienia modelu, przygotowanie eksperymentu, trening i wznowienie. |
+| `detekcja_swin/05_pig_train.ipynb` | W obecnej konfiguracji przeprowadza walidację krzyżową według kojca. W każdej iteracji pozostawia jeden kojec do walidacji. Osobno rezerwuje `rec_0002` jako test. |
+| `detekcja_swin/06_pig_evaluate.ipynb` | Wczytuje `best.pt`, ocenia wybrany zbiór, pokazuje metryki detekcji i zapisuje zestawienie do `results/training/historia_ocen.csv`. |
+| `detekcja_swin/07_pig_predict.ipynb` | Predykcja na zdjęciu lub fragmencie nagrania. Pokazuje ramki, a oznaczony film zapisuje w `results/predictions/`. |
+| `detekcja_swin/08_pig_track.ipynb` | Łączy detekcje świń między klatkami za pomocą ByteTrack. Film z identyfikatorami trajektorii zapisuje w `results/tracking/`. |
+| `detekcja_pasnikow/09_feeder_train.ipynb` | Przygotowuje eksport samych paśników, mapując źródłowe `Feeder=1` na treningowe `feeder=0`. Zapisana klatka bez paśnika jest przykładem negatywnym. Klatka bez zweryfikowanego pliku feeder zostaje pominięta. Obsługuje samo przygotowanie danych oraz trening. |
+| `detekcja_pasnikow/09_feeder_evaluate.ipynb` | Ocenia detektor paśnika, podaje precision, recall i mAP, zestawia TP/FP/FN według nagrania i pokazuje przykłady błędów. |
+| `detekcja_pasnikow/09_feeder_predict.ipynb` | Wykrywa strefę pobierania pokarmu na zdjęciu lub filmie. Zapisuje wizualizację i detekcje CSV/JSON w katalogu wyników etapu 09. |
+| [01_contact.ipynb](../pipelines/kontakt_i_jedzenie/01_contact.ipynb) | Kontakt metodami A/B, predykcja oraz ocena kontaktu; wybór metody na walidacji. |
+| [02_eating_dataset.ipynb](../pipelines/kontakt_i_jedzenie/02_eating_dataset.ipynb) | Przyrostowe przygotowanie przypadków, podgląd i wersjonowany eksport pig_only oraz pig_feeder. |
+| [03_eating_train.ipynb](../pipelines/kontakt_i_jedzenie/03_eating_train.ipynb) | Trening, wznowienie lub nowy eksperyment z wcześniejszych wag. |
+| [04_eating_evaluate_predict.ipynb](../pipelines/kontakt_i_jedzenie/04_eating_evaluate_predict.ipynb) | Walidacja, test i predykcja; podgląd wybranej liczby błędów. |
+| [annotate_eating.py](../pipelines/kontakt_i_jedzenie/annotate_eating.py) | Streamlit: oznaczanie kontaktu oraz eating / not_eating / unknown z podglądem zdjęcia i wycinków. |
+| `detekcja_swin/xai_analysis.ipynb` | Analizuje konkretną detekcję świni. Pokazuje mapy EigenCAM i zmianę odpowiedzi modelu po zasłonięciu części obrazu. |
 
 ### Moduły w services/
 

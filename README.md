@@ -2,9 +2,40 @@
 
 Projekt przygotowuje lokalnie klatki do ręcznego oznaczania na [Ultralytics Platform](https://platform.ultralytics.com/home). Ten proces nie korzysta z FiftyOne ani Label Studio. Nie wymaga modelu i niczego sam nie wysyła.
 
+## Gdzie zacząć
+
+Pipeline’y są pogrupowane według zadania. Nazwy notebooków i zapisane w nich wyniki zostały zachowane.
+
+| Chcę… | Otwieram |
+|---|---|
+| Dodać nagrania i opisać metadane | [dane/01_metadata.py](pipelines/dane/01_metadata.py) |
+| Wyciąć klatki lub podejrzeć zdjęcia | [dane/02_extract_frames.py](pipelines/dane/02_extract_frames.py) |
+| Ustawić zbiory treningowy, walidacyjny i testowy | [dane/podzial_danych_treningowych.py](pipelines/dane/podzial_danych_treningowych.py) |
+| Wyeksportować lub zaimportować anotacje | [anotacje/](pipelines/anotacje/) — pliki 03 i 04 |
+| Poprawić ramki świń | [anotacje/04_annotate_pigs.py](pipelines/anotacje/04_annotate_pigs.py) |
+| Znaleźć pominięte oznaczenia przy pomocy CV | [anotacje/06_02_pig_annotation_review.ipynb](pipelines/anotacje/06_02_pig_annotation_review.ipynb) |
+| Wytrenować detektor świń | [detekcja_swin/05_trening_zwykly.ipynb](pipelines/detekcja_swin/05_trening_zwykly.ipynb) |
+| Uruchomić osobny wariant walidacji krzyżowej | [detekcja_swin/05_pig_train.ipynb](pipelines/detekcja_swin/05_pig_train.ipynb) |
+| Ocenić model lub obejrzeć jego błędy | [detekcja_swin/](pipelines/detekcja_swin/) — notebooki 06 i 06_01 |
+| Uruchomić predykcję, śledzenie lub XAI | [detekcja_swin/](pipelines/detekcja_swin/) — notebooki 07, 08 i xai_analysis |
+| Pracować nad detektorem paśników | [detekcja_pasnikow/](pipelines/detekcja_pasnikow/) |
+| Analizować kontakt i jedzenie | [kontakt_i_jedzenie/](pipelines/kontakt_i_jedzenie/) |
+| Przejrzeć zapisane eksperymenty | [eksperymenty/13_experiments.ipynb](pipelines/eksperymenty/13_experiments.ipynb) |
+
+Polecenia w dokumentacji uruchamiaj z głównego katalogu projektu. W PyCharm używaj
+interpretera projektu, a w notebookach tego samego środowiska z instalacją `pip install -e .`.
+Po przeniesieniu otwartych notebooków zamknij stare karty i otwórz pliki z nowych lokalizacji.
+W istniejących konfiguracjach Run wskaż nową ścieżkę skryptu.
+
+Logika pozostaje w `services/`. Katalogi `data/`, `results/`, lokalne wagi i historyczne
+pliki `.backup` zachowały swoje miejsca. Trening zdalny nie jest jeszcze wdrożony.
+
+Szczegóły: [mapa pipeline’ów](docs/PIPELINES.md), [trening](docs/TRAINING.md),
+[dane](docs/DATA_MANAGEMENT.md), [architektura](ARCHITECTURE.md).
+
 ## Zbiory, trening i porównanie modeli
 
-Uruchom `python pipelines/podzial_danych_treningowych.py` (lub Run w PyCharm).
+Uruchom `python pipelines/dane/podzial_danych_treningowych.py` (lub Run w PyCharm).
 Edytor kafelkowy wymaga Streamlit >= 1.66, dostępnego w środowisku projektu.
 
 Zapisane zbiory początkowe, wersja 1:
@@ -14,10 +45,14 @@ Zapisane zbiory początkowe, wersja 1:
 | `jasne_v1` | 11 / 2 / 2 | 462 |
 | `mieszane_v1` | 15 / 4 / 4 | 618 |
 | `ciemne_test_v1` | 0 / 0 / 2 | 45 |
+| `jasne_trening_ciemne_test_v1` | 11 / 2 / 1 | 406 |
 
 Jasny test to `rec_0019`, `rec_0023`; ciemny test to `rec_0020`, `rec_0024`.
 Wspólny ciemny test jest wyłączony z obu treningów i ich walidacji. Słabe
-światło rozpoznajemy po wpisie „Słabe oświetlenie” w opisie metadanych.
+światło rozpoznajemy po wpisie „Słabe oświetlenie” w opisie metadanych,
+z wyjątkiem jaśniejszych kojców kończących się na 3 lub 4. Historyczny
+`ciemne_test_v1` zachowuje pierwotny skład. Nowszy `jasne_trening_ciemne_test_v1`
+ma trening i walidację z `jasne_v1`, a test tylko z `rec_0024` (22 klatki).
 Nagrania `rec_0006`, `rec_0030`, `rec_0031` nie miały gotowych etykiet przy
 utworzeniu tych wersji, więc pozostały poza nimi.
 
@@ -77,13 +112,13 @@ python -m pip install -e .
 
 Nie powtarzaj instalacji, jeżeli zależności już działają. Wymagany Python 3.11–3.13. Streamlit i OpenCV są zależnościami tego etapu; nie trzeba instalować pakietów do treningu.
 
-Następnie uruchom `pipelines/01_metadata.py` przyciskiem **Run** w PyCharm lub:
+Następnie uruchom `pipelines/dane/01_metadata.py` przyciskiem **Run** w PyCharm lub:
 
 ```sh
-python pipelines/01_metadata.py
+python pipelines/dane/01_metadata.py
 ```
 
-Alternatywa: `python -m streamlit run pipelines/01_metadata.py`.
+Alternatywa: `python -m streamlit run pipelines/dane/01_metadata.py`.
 
 ## 2. Wrzuć filmy i uzupełnij braki
 
@@ -97,51 +132,23 @@ Rejestr to `data/metadata/recordings.json`. Zapis zachowuje poprzednią wersję 
 
 Wykrywanie nowych filmów nie oblicza pełnych SHA256 wielogigabajtowych źródeł; zachowuje ich parametry oraz rozmiar/czas modyfikacji. Sumy kontrolne JPG są obliczane podczas ekstrakcji.
 
-### OneDrive przez rclone — bez lokalnej kopii filmu
+### Dostęp do filmów
 
-Skrypt `pipelines/00_connect_onedrive.py` montuje wyłącznie folder źródeł przez `rclone nfsmount` z `--read-only --vfs-cache-mode off`. Film jest odczytywany przez sieć do buforów pamięci, bez pliku cache na dysku. Metadane, JPG, adnotacje i wyniki pozostają lokalnie. Do dostępu potrzebny jest Internet; pełna ekstrakcja odczytuje cały film i może przesłać większość jego zawartości. Źródła otwierają również odczyt nagłówków w etapie 01, selektor ROI oraz notebooki predykcji i śledzenia.
+`data/videos/` może być lokalnym katalogiem lub dowiązaniem. W aktualnym środowisku
+wskazuje folder aplikacji OneDrive; dostępność filmu zależy od tej aplikacji.
+Porządkowanie kodu nie zmienia źródeł ani ich połączenia z chmurą.
 
-W tym środowisku oficjalny rclone 1.76.0 dla Apple Silicon znajduje się w `.tools/rclone`. Ten katalog nie jest wersjonowany. Na innym komputerze zainstaluj [oficjalny rclone dla macOS](https://rclone.org/install/#macos-installation) obsługujący `nfsmount`, umieszczając plik wykonywalny w `.tools/rclone` lub w PATH. [Opis montowania](https://rclone.org/commands/rclone_nfsmount/).
-
-Pierwsze uruchomienie, w terminalu PyCharm w katalogu projektu:
-
-```sh
-python pipelines/00_connect_onedrive.py configure
-```
-
-W kreatorze wybierz nowe połączenie (`n`), nazwij je **onedrive_pigs**, a w polu `Storage` wpisz dokładnie **onedrive** (Microsoft OneDrive). **opendrive** to inna usługa. Pola identyfikatora i sekretu własnej aplikacji pozostaw domyślne. Zaloguj się w przeglądarce na konto uczelniane, wybierz właściwy OneDrive zawierający folder `wideo_rozpoznawanie_swin`, zatwierdź konfigurację i zakończ kreator (`q`). Skrypt prosi o uprawnienia odczytu. Dane logowania trafiają wyłącznie do ignorowanego przez Git `data/cloud_access/rclone.conf`, w katalogu dostępnym dla właściciela. Przed montowaniem sprawdzane są nazwa i typ połączenia; niezgodność nie zmienia dotychczasowej ścieżki filmów.
-
-Następnie uruchom przez Run lub w terminalu:
-
-```sh
-python pipelines/00_connect_onedrive.py
-```
-
-Skrypt sprawdza dostępność i rozmiary zarejestrowanych źródeł, po czym atomowo przełącza dowiązanie `data/videos` na `data/cloud_videos`. Nie otwiera treści filmów podczas podłączania. Brak lub niezgodny rozmiar źródła zatrzyma przełączenie; skrypt nie czeka na synchronizację wszystkich plików. Poprzedni cel dowiązania zachowuje w `data/cloud_access/previous_video_link.txt`. Nie zmienia ID, rejestru ani historycznych JSON-ów. Po restarcie komputera uruchom połączenie ponownie. Błąd montowania jest opisany w `data/cloud_access/mount.log`.
-
-Odłączenie po zakończeniu pracy:
-
-```sh
-python pipelines/00_connect_onedrive.py disconnect
-```
-
-Nie ma automatycznego powrotu do aplikacji OneDrive po odłączeniu rclone: odczyt źródeł zgłosi brak połączenia. Lokalne metadane i klatki pozostają dostępne. Przed pierwszym poprawnym podłączeniem rclone dotychczasowe dowiązanie nadal korzysta z aplikacji OneDrive, która może pobierać film na dysk. Wcześniejsze kopie pobrane przez tę aplikację nie są usuwane przez rclone; aby zwolnić ich miejsce, użyj **Zwolnij miejsce** w oryginalnym folderze OneDrive w Finderze. Nie usuwaj filmów — usunięcie w folderze synchronizowanym usuwa je również z chmury.
-
-Powiązanie to `recording_id → filepath → źródło`; klatki dodatkowo zawierają ID nagrania i historyczną kopię jego metadanych. Przy zmianie fizycznej lokalizacji zachowujemy `data/videos` i nazwy plików. Montowanie toleruje różnicę `.mp4`/`.MP4`. Jeśli czas modyfikacji różni się od zapisanego, ekstrakcja dopuszcza źródło wyłącznie po sprawdzeniu zgodnego rozmiaru i zapisanej sumy SHA-256. Odczyt do obliczenia sumy jest strumieniowy, bez zapisu filmu, ale może potrwać. Brak sumy lub różna zawartość zatrzymuje operację. Historycznych snapshotów ani sygnatur nie przepisujemy.
-
-Ręczne sprawdzenie po zalogowaniu (bez uruchamiania treningu/predykcji):
-
-1. Podłącz źródła, otwórz etap 01 i dwukrotnie odśwież listę. Istniejące nagrania powinny zachować ID i metadane, bez duplikatów.
-2. Dodaj nowy film w OneDrive, odśwież etap 01 i uzupełnij metadane. Sprawdź przejście do grupy **Uzupełnione** oraz ponowne odświeżenie bez nowego ID dla tego samego pliku.
-3. W etapie 02 wybierz nowe nagranie bez istniejących klatek i ustaw interwał. Kliknij **Przetwórz**. Po pobraniu filmu wybierz ROI. Wyniki trafią do `data/frames/<ID>/`.
-4. Odłącz źródła. Metadane oraz wcześniej zapisane zdjęcia powinny być dostępne lokalnie; próba otwarcia źródła powinna wymagać ponownego połączenia. Rclone nie tworzy dyskowego cache filmu.
+Starszy opis odwoływał się do `00_connect_onedrive.py`, którego nie ma w aktualnym
+repozytorium. Nie jest to obecnie dostępne polecenie uruchomieniowe.
+Nie usuwaj źródłowych filmów z folderu synchronizowanego, aby zwolnić miejsce.
+Metadane, wycięte klatki i etykiety są przechowywane lokalnie, niezależnie od dostępności filmu.
 
 ## 3. Podziel nagranie na klatki
 
 Po zapisaniu metadanych uruchom drugi skrypt:
 
 ```sh
-python pipelines/02_extract_frames.py
+python pipelines/dane/02_extract_frames.py
 ```
 
 Skrypt otwiera interfejs Streamlit. W karcie **Nowa ekstrakcja** wybierz jedno lub kilka nagrań, ustaw odstęp między zdjęciami w sekundach i kliknij **Przetwórz**. Lista pokazuje statusy wszystkich nagrań, ale wybierać można tylko nagrania z kompletnymi wymaganymi metadanymi, bez wcześniejszej ekstrakcji. **Odśwież listę** wczytuje aktualny stan po zmianach w etapie 01.
@@ -152,7 +159,7 @@ Nagrania są obsługiwane pojedynczo, w kolejności wyboru: pobranie pierwszego 
 
 Osobne paski pokazują kolejkę nagrań, pobieranie oraz ekstrakcję. Pobieranie pokazuje procent odczytanych bajtów, MB / rozmiar filmu, czas i średnią szybkość odczytu. Interfejs odświeża się również podczas blokującego oczekiwania na chmurę. Jeśli OneDrive nie udostępnia bajtów przed ukończeniem własnego pobierania, program pokazuje czas oczekiwania zamiast zgadywanego procentu transferu OneDrive. Po pobraniu pasek pozostaje na 100%, a postęp ekstrakcji pojawia się osobno.
 
-Lista nagrań, odświeżenie listy oraz podgląd zdjęć czytają wyłącznie lokalny rejestr, klatki i oznaczenia. Nie sprawdzają dostępności filmów ani nie otwierają nagrań z ekstrakcją lub oznaczeniami. Uruchomienie przez `python pipelines/02_extract_frames.py` wyłącza również obserwowanie plików przez Streamlit. Przy ręcznym uruchamianiu użyj `python -m streamlit run pipelines/02_extract_frames.py --server.fileWatcherType none`.
+Lista nagrań, odświeżenie listy oraz podgląd zdjęć czytają wyłącznie lokalny rejestr, klatki i oznaczenia. Nie sprawdzają dostępności filmów ani nie otwierają nagrań z ekstrakcją lub oznaczeniami. Uruchomienie przez `python pipelines/dane/02_extract_frames.py` wyłącza również obserwowanie plików przez Streamlit. Przy ręcznym uruchamianiu użyj `python -m streamlit run pipelines/dane/02_extract_frames.py --server.fileWatcherType none`.
 
 Błąd jest widoczny w interfejsie i w podsumowaniu. Istniejące, również przerwane ekstrakcje są zablokowane przed ponownym uruchomieniem w interfejsie. Jawne wznowienie pozostaje dostępne przez `frames.resume_extraction()`.
 
@@ -179,7 +186,7 @@ Numery w przykładzie są ilustracją; rzeczywiste wynikają z FPS i wybranego i
 
 ## 4. Eksportuj nieoznaczone zdjęcia
 
-Uruchom `python pipelines/02_extract_frames.py` lub `python pipelines/03_export_ultralytics.py`. Oba otwierają ten sam interfejs z kartą **Eksport do Ultralytics**.
+Uruchom `python pipelines/dane/02_extract_frames.py` lub `python pipelines/anotacje/03_export_ultralytics.py`. Oba otwierają ten sam interfejs z kartą **Eksport do Ultralytics**.
 
 1. Wybierz nagrania albo zaznacz **Wybierz wszystkie nagrania z nieoznaczonymi zdjęciami**. Lista pokazuje liczbę zdjęć do oznaczenia dla ukończonych ekstrakcji.
 2. Opcjonalnie wpisz nową nazwę paczki i kliknij **Eksportuj nieoznaczone zdjęcia**.
@@ -204,7 +211,7 @@ Nie traktuj podziału train/val nadanego na platformie jako zatwierdzonego podzi
 
 ## 6. Importuj oznaczenia do lokalnych etykiet
 
-W tym samym interfejsie otwórz kartę **Import oznaczeń**. Możesz też uruchomić `python pipelines/04_import_ultralytics.py`, który otwiera wspólny interfejs.
+W tym samym interfejsie otwórz kartę **Import oznaczeń**. Możesz też uruchomić `python pipelines/anotacje/04_import_ultralytics.py`, który otwiera wspólny interfejs.
 
 1. Przeciągnij plik `.ndjson` z Ultralytics Platform albo `.zip` w formacie YOLO z folderem `labels` oraz `data.yaml` / `classes.txt` określającym klasę `0: pig`.
 2. Potwierdź, że ramki zostały ręcznie sprawdzone, i kliknij **Importuj oznaczenia**.
@@ -218,21 +225,21 @@ Oryginał wgranego pliku jest zachowywany w `data/imports/uploads/`, a raport i 
 
 ## Uruchamianie interfejsów
 
-Wszystkie pliki startowe znajdują się w `pipelines/`. Pozostałe pliki Python w tym folderze są wspólną logiką i nie uruchamia się ich osobno.
+Pliki startowe znajdują się w podkatalogach `pipelines/`. Moduły `dane/roi.py` i `anotacje/import_dialog.py` są używane przez interfejsy; nie uruchamia się ich osobno.
 
 | Kolejność | Plik | Jedyna rola |
 | --- | --- | --- |
-| 1 | `pipelines/01_metadata.py` | Uruchamia Streamlit, wykrywa nowe filmy i pozwala uzupełnić metadane. |
-| 2 | `pipelines/02_extract_frames.py` | Wspólny interfejs ekstrakcji, podglądu, eksportu i importu. |
-| 3 | `pipelines/03_export_ultralytics.py` | Otwiera ten sam interfejs z kartą eksportu. |
-| 4 | `pipelines/04_import_ultralytics.py` | Otwiera ten sam interfejs z kartą importu. |
+| 1 | `pipelines/dane/01_metadata.py` | Uruchamia Streamlit, wykrywa nowe filmy i pozwala uzupełnić metadane. |
+| 2 | `pipelines/dane/02_extract_frames.py` | Wspólny interfejs ekstrakcji, podglądu, eksportu i importu. |
+| 3 | `pipelines/anotacje/03_export_ultralytics.py` | Otwiera ten sam interfejs z kartą eksportu. |
+| 4 | `pipelines/anotacje/04_import_ultralytics.py` | Otwiera ten sam interfejs z kartą importu. |
 
 Z głównego katalogu projektu, po aktywowaniu `.venv`:
 
 ```sh
-python pipelines/01_metadata.py
-python pipelines/02_extract_frames.py
-python pipelines/03_export_ultralytics.py
+python pipelines/dane/01_metadata.py
+python pipelines/dane/02_extract_frames.py
+python pipelines/anotacje/03_export_ultralytics.py
 ```
 
 Etap 1 służy do metadanych. Ekstrakcja, podgląd zdjęć, eksport i import są dostępne w jednym oknie. Kontrola JPG/JSON jest częścią ekstrakcji, pakowania i importu.

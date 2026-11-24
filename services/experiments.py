@@ -69,7 +69,7 @@ def experiment_path(name, version=None):
 
 
 def _group(path):
-    if path.name in ('metrics.csv', 'metrics.json', 'metrics.yaml', 'validation.json', 'test.json', 'metryki.csv', 'podsumowanie.csv'):
+    if path.name in ('metrics.csv', 'metrics.json', 'metrics.yaml', 'validation.json', 'contact_validation.json', 'test.json', 'metryki.csv', 'podsumowanie.csv'):
         return 'metrics'
     if path.suffix.lower() in ('.csv', '.json', '.txt'):
         return 'tables'

@@ -5,13 +5,17 @@ from sklearn.metrics import accuracy_score, confusion_matrix, precision_recall_f
 from .eating import CLASSES, decisions, probabilities
 
 
-def split_scores(model, dataset, manifest, variant, part):
+def split_scores(model, dataset, manifest, variant, part, *, device=None, batch_size=32, cache=None):
+    from .io import digest
     cases = [c for c in manifest['cases'] if c['split'] == part]
-    paths = [str(dataset / variant / part / c['label'] / c['file']) for c in cases]
+    paths = [dataset / variant / part / c['label'] / c['file'] for c in cases]
     if not paths:
         raise ValueError(f'Brak przypadków w {part}.')
-    batches = [probabilities(model, paths[i:i+32], manifest['size']) for i in range(0, len(paths), 32)]
-    return [c['label'] for c in cases], np.concatenate(batches)
+    for case, path in zip(cases, paths):
+        if case.get('crop_sha256') and digest(path) != case['crop_sha256'][variant]:
+            raise ValueError(f'{path}: wycinek zmienił się od eksportu.')
+    return [c['label'] for c in cases], probabilities(model, paths, manifest['size'], device=device,
+                                                    batch_size=batch_size, cache=cache)
 
 
 def metrics(truth, scores, threshold):

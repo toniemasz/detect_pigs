@@ -114,7 +114,7 @@ def test_export_launcher_uses_inline_parameters(monkeypatch):
     from services import exports
     calls = []
     monkeypatch.setattr(exports, 'export_recordings', lambda ids, name=None: calls.append((ids, name)))
-    namespace = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'pipelines/03_export_ultralytics.py'), run_name='__main__')
+    namespace = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'pipelines/anotacje/03_export_ultralytics.py'), run_name='__main__')
     assert calls == [(namespace['RECORDING_IDS'], namespace['EXPORT_NAME'])]
 
 def test_resume_after_interruption(local,monkeypatch):
@@ -166,7 +166,7 @@ def test_extract_launcher_import_does_not_process_data(monkeypatch):
     from services import frames
     def unexpected(*args, **kwargs): pytest.fail('Import launchera nie może wykonywać ekstrakcji.')
     monkeypatch.setattr(frames, 'extract_frames', unexpected)
-    namespace = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'pipelines/02_extract_frames.py'))
+    namespace = runpy.run_path(str(Path(__file__).resolve().parents[1] / 'pipelines/dane/02_extract_frames.py'))
     assert namespace['RECORDING_IDS'] == ['rec_0001']
     assert 'OVERWRITE' not in namespace and 'MODE' not in namespace
 
@@ -174,7 +174,7 @@ def test_extract_launcher_import_does_not_process_data(monkeypatch):
 def test_interactive_roi_crop_resume_and_cancel(local, monkeypatch):
     import cv2
     ident = register(local)
-    from pipelines import roi
+    from pipelines.dane import roi
     selections = []
     def select(frame, recording_id):
         selections.append(frame.shape)
@@ -199,7 +199,7 @@ def test_interactive_roi_crop_resume_and_cancel(local, monkeypatch):
 
 def test_polygon_selection_crops_masks_and_saves(local, monkeypatch):
     import cv2
-    from pipelines import roi
+    from pipelines.dane import roi
     ident = register(local)
     polygon = [[2, 3], [18, 3], [2, 15]]
     monkeypatch.setattr(roi, '_select_preview_roi', lambda *args: {'polygon': polygon})
@@ -257,7 +257,7 @@ def test_changed_source_is_rejected(local):
 
 def test_streamlit_edits_metadata_only(local):
     AppTest=pytest.importorskip('streamlit.testing.v1').AppTest
-    app=Path(__file__).resolve().parents[1]/'pipelines/01_metadata.py'
+    app=Path(__file__).resolve().parents[1]/'pipelines/dane/01_metadata.py'
     at=AppTest.from_file(str(app), default_timeout=15).run()
     assert not at.exception and not at.error
     assert not (settings.DATA / 'metadata/recordings.json').exists()
@@ -283,7 +283,7 @@ def test_export_reviewed_zip_import_and_prepare_yolo_lists(local, monkeypatch):
     import cv2
     import numpy as np
     import yaml
-    from pipelines import import_dialog
+    from pipelines.anotacje import import_dialog
     from services.datasets import prepare_dataset, verify_dataset
 
     train = register(local)
@@ -314,7 +314,7 @@ def test_export_reviewed_zip_import_and_prepare_yolo_lists(local, monkeypatch):
 
     monkeypatch.setattr(import_dialog, 'choose_source', lambda: annotated_zip)
     monkeypatch.setattr(import_dialog, 'confirm_annotations', lambda: True)
-    script = Path(__file__).resolve().parents[1] / 'pipelines/04_import_ultralytics.py'
+    script = Path(__file__).resolve().parents[1] / 'pipelines/anotacje/04_import_ultralytics.py'
     runpy.run_path(str(script), run_name='__main__')
     split = settings.ROOT / 'configs/split.yaml'
     split.parent.mkdir()

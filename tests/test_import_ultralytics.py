@@ -9,7 +9,7 @@ from configs import settings
 from services.io import digest
 from services.annotations import class_mapping, import_annotations as service_import, validate_box
 from services.errors import BatchOperationError
-from pipelines.import_dialog import show_report
+from pipelines.anotacje.import_dialog import show_report
 
 
 def import_annotations(*args, **kwargs):
@@ -248,7 +248,7 @@ def test_changed_image_or_export_manifest_is_rejected(local):
 
 
 def test_cancel_and_confirm_picker(local, monkeypatch):
-    import pipelines.import_dialog as module
+    import pipelines.anotacje.import_dialog as module
     monkeypatch.setattr(module, 'choose_source', lambda: None)
     assert module.import_from_dialog() is None
     path = source(local, 1)

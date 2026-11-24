@@ -191,7 +191,7 @@ def scan_missing_pigs(dataset_name, dataset_version, cv_name, output, *, confide
             raise ValueError(f'{run.name}: model nie pochodzi z wybranego podziału CV.')
         jobs.append((run, split['val']))
     if missing:
-        raise ValueError('Najpierw wykonaj brakujące treningi w 05_pig_train.ipynb '
+        raise ValueError('Najpierw wykonaj brakujące treningi w pipelines/detekcja_swin/05_pig_train.ipynb '
                          f'(NAME={cv_name!r}, DATASET_NAME={dataset_name!r}, '
                          f'DATASET_VERSION={dataset_version}): ' + ', '.join(missing))
     if test_run is not None:

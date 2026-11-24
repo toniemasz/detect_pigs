@@ -1,222 +1,136 @@
-# Pipeline'y
+# Pipeline’y — co uruchomić
 
-## Przegląd brakujących oznaczeń — 06_02
+Pipeline kontaktu i jedzenia obejmuje cztery notebooki i stronę do oznaczania.
+Pozostałe etapy zachowują nazwy plików w katalogach odpowiadających ich zadaniom.
+Kod wspólny pozostaje w `services/`; dane i wyniki zachowały dotychczasowe ścieżki.
 
-`pipelines/06_02_pig_annotation_review.ipynb` przygotowuje modele CV według kojca
-i kolejkę zdjęć z detekcjami bez pasującej anotacji. Każdy kojec train/val jest
-sprawdzany modelem, który nie trenował na nim; test korzysta z oddzielnie wybranego
-modelu z kontrolą rozłączności kojców. Notebook nie zmienia stałych przydziałów.
+## Mapa
 
-Ostatnia komórka otwiera istniejący edytor `04_annotate_pigs.py` z kolejką.
-Widać wszystkie oznaczenia i nowe propozycje. Enter akceptuje ramkę, E pozwala
-zmienić jej rozmiar i pozycję, D odrzuca, A dodaje ręcznie, Z cofa, S zapisuje
-całe zdjęcie. Postęp jest przechowywany w `results/annotation_review/*.json`;
-ponowne otwarcie pomija zapisane zdjęcia. Nowa analiza wymaga nowej nazwy kolejki.
+| Plik | Zastosowanie |
+|---|---|
+| [anotacje/03_export_ultralytics.py](../pipelines/anotacje/03_export_ultralytics.py) | Panel eksportu nieoznaczonych klatek do Ultralytics. |
+| [anotacje/04_annotate_feeder.py](../pipelines/anotacje/04_annotate_feeder.py) | Ręczne ramki paśników na zdjęciach z oznaczonymi świniami. |
+| [anotacje/04_annotate_pigs.py](../pipelines/anotacje/04_annotate_pigs.py) | Edytor propozycji i ramek świń; przyjmuje także kolejkę z 06_02. |
+| [anotacje/04_import_ultralytics.py](../pipelines/anotacje/04_import_ultralytics.py) | Wspólny panel importu zatwierdzonych oznaczeń. |
+| [anotacje/06_02_pig_annotation_review.ipynb](../pipelines/anotacje/06_02_pig_annotation_review.ipynb) | Przegląd pominiętych anotacji: modele CV, kolejka podejrzanych zdjęć i edytor. |
+| [anotacje/import_dialog.py](../pipelines/anotacje/import_dialog.py) | Obsługa importu i jego raportu dla interfejsów; nie uruchamiaj osobno. |
+| [dane/01_metadata.py](../pipelines/dane/01_metadata.py) | Wykrywanie nagrań, formularz metadanych i przegląd braków. |
+| [dane/02_extract_frames.py](../pipelines/dane/02_extract_frames.py) | Wspólny panel: ekstrakcja, podgląd klatek, eksport i import oznaczeń. |
+| [dane/podzial_danych_treningowych.py](../pipelines/dane/podzial_danych_treningowych.py) | Nazwane wersje zbiorów, kafelki nagrań, cele procentowe i powiązane eksperymenty. |
+| [dane/prepare_dataset.py](../pipelines/dane/prepare_dataset.py) | Przygotowanie nowego katalogu treningu z zapisanej wersji zbioru, bez uruchamiania YOLO. |
+| [dane/roi.py](../pipelines/dane/roi.py) | Moduł selektora ROI używany przez ekstrakcję; nie uruchamiaj osobno. |
+| [detekcja_pasnikow/09_feeder_evaluate.ipynb](../pipelines/detekcja_pasnikow/09_feeder_evaluate.ipynb) | Ocena detektora paśników. |
+| [detekcja_pasnikow/09_feeder_predict.ipynb](../pipelines/detekcja_pasnikow/09_feeder_predict.ipynb) | Predykcja paśników. |
+| [detekcja_pasnikow/09_feeder_train.ipynb](../pipelines/detekcja_pasnikow/09_feeder_train.ipynb) | Trening detektora paśników. |
+| [detekcja_swin/05_pig_train.ipynb](../pipelines/detekcja_swin/05_pig_train.ipynb) | Osobny wariant CV według kojców; stały test poza rotacją. |
+| [detekcja_swin/05_trening_zwykly.ipynb](../pipelines/detekcja_swin/05_trening_zwykly.ipynb) | Trening lub wznowienie detektora świń na stałym podziale. |
+| [detekcja_swin/06_01_pig_errors.ipynb](../pipelines/detekcja_swin/06_01_pig_errors.ipynb) | Wyświetlanie wybranej liczby zdjęć z błędami modelu. |
+| [detekcja_swin/06_pig_evaluate.ipynb](../pipelines/detekcja_swin/06_pig_evaluate.ipynb) | Ocena wybranego modelu na nazwanej wersji zbioru. |
+| [detekcja_swin/07_pig_predict.ipynb](../pipelines/detekcja_swin/07_pig_predict.ipynb) | Predykcja na zapisanym zbiorze lub opcjonalnie pojedynczym wejściu. |
+| [detekcja_swin/08_pig_track.ipynb](../pipelines/detekcja_swin/08_pig_track.ipynb) | Śledzenie świń przez ByteTrack. |
+| [detekcja_swin/xai_analysis.ipynb](../pipelines/detekcja_swin/xai_analysis.ipynb) | Analiza konkretnej detekcji: mapy cech, EigenCAM i zasłanianie fragmentów. |
+| [eksperymenty/13_experiments.ipynb](../pipelines/eksperymenty/13_experiments.ipynb) | Przegląd kart, wersji, wyników historycznych i filtr zbioru. |
+| [01_contact.ipynb](../pipelines/kontakt_i_jedzenie/01_contact.ipynb) | Kontakt metodami A/B, predykcja oraz ocena kontaktu; wybór metody na walidacji. |
+| [02_eating_dataset.ipynb](../pipelines/kontakt_i_jedzenie/02_eating_dataset.ipynb) | Przyrostowe przygotowanie przypadków, podgląd i wersjonowany eksport pig_only oraz pig_feeder. |
+| [03_eating_train.ipynb](../pipelines/kontakt_i_jedzenie/03_eating_train.ipynb) | Trening, wznowienie lub nowy eksperyment z wcześniejszych wag. |
+| [04_eating_evaluate_predict.ipynb](../pipelines/kontakt_i_jedzenie/04_eating_evaluate_predict.ipynb) | Walidacja, test i predykcja; podgląd wybranej liczby błędów. |
+| [annotate_eating.py](../pipelines/kontakt_i_jedzenie/annotate_eating.py) | Streamlit: oznaczanie kontaktu oraz eating / not_eating / unknown z podglądem zdjęcia i wycinków. |
 
-Po korekcie etykiet zapisz nową wersję zbioru na stronie podziału danych, bez
-przesuwania nagrań. Dotychczasowe wersje zachowują poprzednie etykiety.
-Propozycje wymagają oceny człowieka; brak propozycji nie oznacza braku pominięć.
+## Uruchamianie
 
-Każdy numerowany plik to krótki przykład wywołania funkcji. Można edytować go
-bezpośrednio i uruchamiać w PyCharm lub importować funkcje z `pipelines`.
-Parametry katalogów i nazwy zbiorów są w `configs/settings.py`.
+Korzystaj z interpretera projektu. Przy pierwszej instalacji wykonaj z katalogu
+głównego `python -m pip install -e ".[train,annotate,notebook]"`. Instalacja edytowalna
+udostępnia `configs`, `services` i `pipelines` również notebookom w podkatalogach.
 
-## 01 — dodanie nagrania
-
-`add_video(path, date, building, pen, camera, farm="", camera_position="",
-recording_type="pen", description="", pig_count=None)`.
-
-Podaj datę ISO `YYYY-MM-DD`. Wypełnij gospodarstwo, pozycję i rodzaj nagrania
-według potrzeb (np. `pen` lub `corridor`). `pen` może oznaczać kojec lub korytarz.
-Funkcja odczytuje FPS, rozmiar obrazu, liczbę klatek i czas. SHA-256 zawartości
-zapobiega ponownemu importowi także po zmianie nazwy pliku. Hash czyta film tylko
-przy jawnym dodawaniu; Codex nie musi go analizować podczas pracy nad kodem.
-Metadane są zapisywane atomowo do jednego pliku `data/recordings.json`.
-Powtórzony import zwraca wcześniejsze ID i nie zmienia zapisanych metadanych.
-Kolejne ID to `REC_0001`, `REC_0002` itd. Rejestracja nie przenosi źródła.
-
-## 02 — klatki
-
-`extract_frames(recording_id=None, interval_seconds=3, roi=None)` w `pipelines/video.py`.
-
-Cała obsługa kolejki i przypisania ROI jest w tej funkcji. Wywołanie bez ID
-samodzielnie wykrywa oczekujące nagrania, wypisuje listę i przetwarza je kolejno:
-
-```python
-from pipelines.video import extract_frames
-extract_frames(interval_seconds=3)
-```
-
-Dla każdego nagrania używa jego zapisanego ROI, a gdy go brakuje, otwiera okno
-z przykładową klatką do zaznaczenia. Wywołanie `extract_frames("REC_0001")`
-ogranicza pracę do jednego filmu. Skrypt 02 nie jest wymagany do tej obsługi.
-
-Numery oryginalnych klatek są **liczone od zera**. Sekwencyjne dekodowanie OpenCV
-zachowuje numerację; `grab` pomija konwersję klatek nieprzeznaczonych do zapisu.
-Powtórne uruchomienie nie dodaje duplikatów; brakujący plik istniejącego rekordu
-jest odtwarzany. Inny interwał może dodać kolejne klatki, bez usuwania poprzednich.
-Jeśli nagranie ma już zapisane `extraction_roi`, funkcja korzysta z niego bez pytania.
-W przeciwnym razie otwiera pierwszą klatkę filmu w oknie OpenCV z przyciskami:
-przeciągnij myszą i kliknij **Zatwierdź** (Enter/Spacja). Poza zaznaczeniem obraz
-jest przyciemniony. **Cały kadr** (`F`) zatwierdza pełny obszar nagrania bez kadrowania.
-**Od nowa** (`R`) czyści wybór, a Esc lub `C` anuluje i zatrzymuje przetwarzanie.
-Podgląd mieści się w 960 × 540 pikselach; ROI zapisuje się w oryginalnych pikselach.
-Film jest odczytywany tylko raz, a podgląd przygotowywany przed interakcją.
-Obsługa myszy tylko aktualizuje stan; rysowanie następuje po zmianie zaznaczenia,
-maksymalnie około 30 razy na sekundę. Nie przeliczamy kadru 4K podczas przeciągania.
-
-### Nieregularny obszar (wielokąt)
-
-Przycisk **Wielokąt / Prostokąt** lub `P` przełącza tryb. W trybie wielokąta klikaj
-narożniki po obwodzie (minimum 3). Punkty są ponumerowane. PPM lub Backspace cofa
-ostatni punkt, `R` czyści punkty, a Enter zatwierdza. Nie zamykaj kształtu ponownym
-kliknięciem pierwszego punktu; zamknięcie następuje automatycznie.
-Kształty wklęsłe są obsługiwane, przecinające się krawędzie są odrzucane.
-Przycisk **Cały kadr** działa także w tym trybie.
-
-W JSON zapisujemy `extraction_polygon` jako listę `[x, y]` w pikselach oryginału.
-`extraction_roi` jest wtedy prostokątem obejmującym te punkty. Zdjęcie wycinamy do
-tego prostokąta, a piksele poza wielokątem zaczerniamy maską OpenCV. Maska jest
-przygotowana raz, a następnie stosowana do każdej zapisywanej klatki. Ponowne
-uruchomienie używa zapisanych punktów bez pytania.
-
-To maska obszaru analizy, nie anotacja segmentacyjna świń. YOLO i Label Studio
-nadal otrzymują prostokątne zdjęcia, a TXT zawiera ramki detekcji w układzie
-wyciętego zdjęcia. Maska jest stała w obrazie, dlatego ten wybór zakłada nieruchomą
-kamerę. Nie zmieniaj wielokąta przy istniejących klatkach i etykietach.
-Z kodu można wybrać kształt przez
-`extract_frames("REC_0001", roi={"polygon": [[10, 10], [400, 10], [200, 300]]})`
-przed pierwszą ekstrakcją.
-
-W kodzie Python można nadal podać jawne `roi=(x, y, width, height)` w pikselach filmu.
-Zapisane ROI jest stałe, żeby nie zmieniać geometrii istniejących anotacji.
-
-Uruchomienie skryptu 02 bez argumentów pokazuje kolejkę i pyta o ID lub `all`.
-Możesz też użyć jednej z komend:
+Przykładowe polecenia, uruchamiane z katalogu głównego projektu:
 
 ```sh
-python pipelines/02_extract_frames.py --list
-python pipelines/02_extract_frames.py --recording-id REC_0001
-python pipelines/02_extract_frames.py --all --interval-seconds 3
+python pipelines/dane/01_metadata.py
+python pipelines/dane/02_extract_frames.py
+python pipelines/dane/podzial_danych_treningowych.py
+python pipelines/anotacje/03_export_ultralytics.py
+python pipelines/anotacje/04_import_ultralytics.py
+python -m pipelines.anotacje.04_annotate_pigs
+python -m pipelines.anotacje.04_annotate_feeder rec_0002
+python -m pipelines.dane.prepare_dataset nowy_trening --dataset jasne_v1 --version 1
 ```
 
-`--all` przetwarza wszystkie oczekujące nagrania kolejno. Przy każdym bez ROI
-czeka na ręczne zaznaczenie; dla pozostałych używa zapisanego obszaru.
-`pending_recordings()` zwraca tę samą kolejkę w Pythonie,
-a `extract_all_pending(interval_seconds=3)` jest zgodnym ze starszym kodem aliasem
-wywołania `extract_frames(interval_seconds=3)`.
-Pole `extraction_completed=True` powstaje dopiero po zakończeniu całego filmu.
-Przerwanie/błąd pozostawia go w kolejce; wznowienie pomija zapisane już klatki.
-Nagrania z poprzedniej wersji bez znacznika zakończenia pojawią się w kolejce raz:
-ponowny przebieg uzupełni znacznik bez duplikowania klatek i użyje zapisanego ROI.
-Jawne `--recording-id` pozwala ponownie przetworzyć także ukończone nagranie.
-Lista nie otwiera filmów i nie skanuje zdjęć.
-Prostokąty YOLO odnoszą się do **wykadrowanego zdjęcia**. ROI pozostaje w rekordzie filmu.
+Pliki Streamlit uruchamiają serwer przy zwykłym Run. W ekstrakcji zachowano
+wyłączenie obserwowania plików. Eksport i import otwierają wspólny panel ekstrakcji.
+Skrypty są nadal dostępne przez Run w PyCharm po wskazaniu ich nowych ścieżek.
+Notebooki otwieraj z nowych katalogów i wybieraj komórki świadomie — część uruchamia trening.
 
-Czas to `frame_number / FPS`, a długość to liczba klatek / FPS. Jest to założenie
-stałego FPS (CFR). Dla nagrań o zmiennym FPS (VFR) czasy są przybliżone; przed
-importem przygotuj osobny film CFR i traktuj go jako rejestrowane źródło.
-Źródeł już zarejestrowanych nie zastępuj innymi plikami.
+## Typowy przebieg
 
-## 03 — predykcje
+1. `dane/01_metadata.py`: dodaj nagrania, uzupełnij metadane.
+2. `dane/02_extract_frames.py`: wybierz nagrania, interwał i ROI; utwórz klatki.
+3. `anotacje/`: wyeksportuj zdjęcia, zaimportuj zatwierdzone ramki lub użyj edytora.
+4. `dane/podzial_danych_treningowych.py`: zapisz nazwę i wersję zbioru.
+5. `detekcja_swin/05_trening_zwykly.ipynb`: uruchom nowy trening albo jawne wznowienie.
+6. `detekcja_swin/06_pig_evaluate.ipynb`: oceń model na wybranym zbiorze.
+7. `detekcja_swin/06_01_pig_errors.ipynb`: obejrzyj wybraną liczbę błędów.
+8. `eksperymenty/13_experiments.ipynb`: przejrzyj zapisane wyniki.
 
-`predict(model_path="models/best.pt", confidence=0.25, device="cpu", overwrite=False)`.
+CV w `05_pig_train.ipynb` to osobny wariant. Notebook nie losuje ponownie
+zapisanych zbiorów; rotuje kojce tylko w swoich przebiegach treningowych.
+Paśniki, kontakt i jedzenie mają własne katalogi, ale korzystają z tych samych
+ID nagrań i nazwanych wersji zbiorów.
 
-Wymagany jest istniejący model detekcji z klasą `pig`. Zwykłe wagi COCO nie mają
-klasy świń. Nie pobieramy modelu ani nie trenujemy go automatycznie. Ultralytics
-wykonuje inferencję, a `fiftyone.utils.ultralytics.to_detections` konwersję wyników.
-Bez `overwrite` predykcje trafiają tylko do `predictions` klatek `unlabeled`
-bez wcześniejszego wyniku. `overwrite=True` przelicza wszystkie klatki w `pigs_frames`,
-również `in_label_studio` i `approved`, nadpisując tylko `predictions` i `prediction_model`.
-Statusy i zatwierdzone `ground_truth` pozostają bez zmian. Pusta lista detekcji też jest wynikiem.
-Zwracana liczba to liczba przeliczonych zdjęć, nie liczba wykrytych świń.
-Predykcje są zapisane w trwałym zbiorze FiftyOne, nie w TXT ani w nowym folderze zdjęć.
-Wykonaj predykcje przed wysłaniem do Label Studio; istniejące zadania nie otrzymują
-automatycznie nowych propozycji, żeby nie nadpisywać pracy człowieka.
+## Korekta pominiętych świń
 
-## 04 — wysłanie do Label Studio
+`anotacje/06_02_pig_annotation_review.ipynb` przygotowuje modele CV według kojca
+i kolejkę detekcji bez pasującej anotacji. Train/val sprawdza model, który nie
+trenował na danym kojcu. Test korzysta z osobno wybranego modelu i kontroli rozłączności.
 
-`send_to_label_studio()` wymaga projektu Community Edition z XML z `configs/`
-i zmiennych środowiskowych opisanych w README. Serwer i pipeline muszą widzieć
-te same pliki `data`. Nie dodawaj osobnego automatycznego importu zdjęć ze storage:
-pipeline tworzy kompletne zadania sam, przez oficjalne REST API.
+Edytor pokazuje wszystkie ramki zdjęcia i propozycje. Enter akceptuje, E edytuje,
+D odrzuca, A dodaje ręcznie, Z cofa, S zapisuje zdjęcie i przechodzi dalej.
+Postęp pozostaje w `results/annotation_review/`; zapisane zdjęcia są pomijane przy
+kolejnym otwarciu. Nowa analiza wymaga nowej nazwy kolejki.
 
-Zadanie ma `frame_id`, `fiftyone_id`, URL obrazu oraz opcjonalne `predictions`.
-Import idzie partiami po 100 zadań. Ponowne uruchomienie odczytuje istniejące zadania,
-pomija wysłane klatki i odtwarza ID zadania po przerwanym wcześniejszym uruchomieniu.
-Nie uruchamiaj równoległych importów. Obsługiwany jest synchroniczny import Community
-Edition; inne edycje mogą wymagać dodatkowej obsługi importów asynchronicznych.
+Po poprawkach zapisz nową wersję zbioru na stronie, zachowując przydziały nagrań.
+Dotychczasowe wersje i wyniki pozostają niezmienione. Brak propozycji modelu nie
+gwarantuje kompletności anotacji.
 
-## 05 — zgoda i synchronizacja
+## Zachowane pliki i ścieżki
 
-W edytorze popraw prostokąty. Wybierz `approved` po sprawdzeniu całego zdjęcia
-i naciśnij Submit/Update. Gdy wynik nie jest gotowy, wybierz `needs_work`.
-To prosta zgoda osoby oznaczającej, nie system ról recenzentów Enterprise.
+Wagi `pipelines/*.pt` pozostają na miejscu. Notebooki treningowe wskazują je
+przez katalog główny projektu, niezależnie od katalogu uruchomienia.
+Pliki `.backup` pozostają historycznymi plikami roboczymi i nie są punktami startowymi.
+Przenoszenie kodu nie zmienia metadanych, etykiet, snapshotów ani wyników w `data/` i `results/`.
 
-`sync_labels()` pobiera zadania stronicami. Dla każdego wybiera najnowszą zapisaną
-anotację według `updated_at` i ID. Nie używa predykcji ani szkiców. Wymaga zgody
-w tej samej wersji anotacji. Skip/anulowanie najnowszej wersji oznacza brak zgody.
-Klasa musi być `pig`, geometria musi mieścić się w obrazie, bez obrotu.
-Błędne dane zatrzymują przebieg, zamiast tworzyć częściowo poprawną etykietę zdjęcia.
-Wcześniej zsynchronizowane zdjęcia innych zadań mogą już być zapisane; ponów przebieg
-po poprawieniu przyczyny. Nie jest to transakcja całego zbioru.
+Szczegóły: [trening](TRAINING.md), [dane](DATA_MANAGEMENT.md), [architektura](../ARCHITECTURE.md).
 
-Dla zgody zapisuje kopię JPEG i `.txt` YOLO oraz pole `ground_truth`, status
-`approved` i hash eksportu. Hash i sprawdzenie plików pozwalają pominąć niezmieniony
-wynik lub odtworzyć uszkodzony eksport. Brak świń daje pustą etykietę, nie brak pliku.
-Zmiana etykiety tworzy najpierw kopię poprzedniej w `data/backups/labels/`.
-Zapis pojedynczej etykiety jest atomowy.
+## Kontakt i jedzenie: nowe dane i kontynuacja
 
-Cofnięcie zgody po wcześniejszym eksporcie odkłada etykietę do backupu, usuwa
-wyłącznie pochodne pliki z `data/labeled/` i czyści `ground_truth`. Źródłowy JPEG
-w `unlabeled/`, film i predykcje pozostają. Usunięte zadanie zgłaszane jest jako błąd;
-nie usuwaj ręcznie projektu ani zadań powiązanych z datasetem.
+W każdym notebooku ustawienia są na początku. `DEVICE` wybiera CPU, MPS albo
+CUDA, a `PREVIEW_COUNT` ogranicza liczbę przykładowych zdjęć (0 wyłącza podgląd).
+Każdy etap korzysta z zapisanych wejść, bez ponownego uruchamiania wcześniejszych.
+`SAVE_MODE` steruje zapisem wyników do rejestru eksperymentów. Robocze oznaczenia,
+eksporty danych i checkpointy są zapisywane niezależnie, aby umożliwić kontynuację.
 
-## 06 — sprawdzenie
+Oznaczanie kontaktu i jedzenia:
 
-`check_data(check_content_duplicates=False)` liczy nagrania i zdjęcia, sprawdza
-źródła, powiązania, statusy, duplikaty ID/ścieżek, brakujące eksporty i geometrię YOLO.
-Porównuje etykiety z `ground_truth`; wykrywa także osierocone pliki etykiet.
-Zgłasza liczbę błędów i listę przyczyn. Skrypt kończy się kodem 1 przy błędach.
-`Nieoznaczone` obejmuje także zdjęcia czekające w Label Studio.
+```sh
+python pipelines/kontakt_i_jedzenie/annotate_eating.py
+```
 
-## 07 — przygotowanie danych i trening
+Po dodaniu zdjęć wykonaj kontakt dla nowych wejść. W notebooku 02 wskaż nowe
+wyniki kontaktu i dotychczasową sesję oznaczania. Stare decyzje zostają zachowane;
+zmienione obrazy lub ramki wymagają ponownej oceny. Wyłączone przypadki pozostają
+w historii, ale nie są eksportowane. Strona pokazuje pełne zdjęcie i oba wycinki.
 
-`pipelines/07_train.py` korzysta z `configs/training.py`.
-`PREPARE_ONLY=True` przygotowuje eksport bez treningu. `False` wyświetla
-orientacyjny czas i wymaga wpisania `tak` przed uruchomieniem modelu.
-Wybór źródeł, własnych nagrań i wyników: [TRAINING.md](TRAINING.md).
+Nowy eksport wymaga nowej nazwy katalogu. `PREVIOUS_DATASET` pozwala wykorzystać
+niezmienione wycinki wcześniejszego eksportu; wycinki są także zapamiętywane w sesji.
+Podział pochodzi z wybranej wersji zbioru i nie jest ponownie losowany. Detekcje
+oraz wyniki klasyfikacji są zapamiętywane według zawartości zdjęć, wag i parametrów.
 
-Opcja `check_content_duplicates=True` odczytuje zawartość wszystkich źródłowych
-JPEG i wykrywa identyczne pliki SHA-256. Jest wyłączona domyślnie, żeby oszczędzać I/O.
-Powtarzające się obrazy mogą być naturalne przy nieruchomej scenie; wymagają oceny.
-Raport nie otwiera GUI ani nie łączy się z Label Studio; najpierw uruchom synchronizację.
+W notebooku 03 `resume` kontynuuje przerwany trening na tym samym zbiorze.
+`finetune` tworzy nowy eksperyment z wcześniejszych wag na rozszerzonym zbiorze.
+Kontrola rozłączności uwzględnia również kojce użyte przez wcześniejsze modele.
+W notebooku 04 wybierz `validation`, `test` albo `predict`. Test i predykcja
+używają progów zapisanych na walidacji. Zachowaj raport walidacji (`metrics` w `KEEP`),
+aby wykorzystać go w oddzielnej sesji.
 
-## Etapy 05–13 · zapisywanie wybranych eksperymentów
-
-W notebookach predykcji, śledzenia i oceny ustaw `SAVE_MODE`. Tryb `ask` pokazuje wynik i pyta o zapis. Po odpowiedzi `tak` możesz zmienić proponowaną nazwę oraz grupy plików. Enter przyjmie ustawienia `EXPERIMENT_NAME` i `KEEP`. Tryb `save` korzysta z tych ustawień bez pytania przy wolnej nazwie. Tryb `none` kończy pracę na podglądzie. Filmy są przetwarzane klatka po klatce, a katalog roboczy jest sprzątany także po odmowie lub wyjątku.
-
-- `tables` zapisuje tabele, w tym pliki kontaktu potrzebne etapowi 11.
-- `metrics` zapisuje metryki w karcie oraz raporty metryk wytworzone przez etap. W ocenie eating obejmuje również `validation.json` z progami do predykcji.
-- `images` zapisuje dostępne wykresy i oznaczone zdjęcia. `video` zapisuje gotowy MP4 w etapach 07, 08 i 09.
-- `KEEP = []` zapisuje samą kartę. `NOTE` służy do opisania celu lub obserwacji.
-
-Każdy zapis publikuje `experiment.json` i wskazuje aktywną wersję w `results/experiments/index.json`. Wybierz własną nazwę, np. `contact_manual_01`. Przy konflikcie możesz podać inną, anulować lub zastąpić wynik po obejrzeniu listy plików i wpisaniu nazwy. Poprzednia wersja pozostaje dostępna w historii. Dodatkowa kopia aktywnego dotąd wyniku znajduje się w katalogu `previous` obok nowego `result`.
-
-**Trening.** Katalog treningu zawiera checkpointy, historię i dane do wznowienia. `SAVE_MODE` steruje dodatkową kartą. W notebookach 05 oddzielne ustawienie `EVAL_MODE` steruje zapisem ewaluacji. W treningu wielowariantowym możesz edytować nazwy poszczególnych kart w słowniku `CARD_NAMES`. Arkusze ręcznej oceny i zatwierdzone zbiory danych mają dotychczasowe lokalizacje.
-
-**Kontakt i eating.** W etapie 10 wybierz `FEEDER_SOURCE = 'manual'` lub `'model'`. Domyślne parametry to metoda B i próg 0,05. Tryb ręczny zakłada nieruchomy kadr w analizowanym przedziale. Dla zdjęć używaj oryginalnych JPG z ekstrakcji. Dla filmu podaj ID z rejestru. Ramki są sprawdzane względem potwierdzonych adnotacji tego nagrania. Indywidualne poprawki obowiązują na oznaczonych klatkach. Dla pozostałych używany jest zweryfikowany wzorzec. Podgląd zdjęcia używa pikseli ROI, a wyniki z filmu pikseli całego kadru. Zmiana ujęcia wewnątrz filmu wymaga osobnej weryfikacji.
-
-Aby użyć kontaktów w `11_eating_dataset.ipynb`, zapisz grupę `tables` i ustaw np. `CONTACT_RUNS = [experiment_path('contact_manual_01')]`. Możesz też wskazać historyczny folder z `contacts.json` i `parameters.json`. Dla całego zbioru wybierz spójne ustawienia kontaktu. Predykcja eating odczytuje źródło paśnika z manifestu zbioru. Starsze manifesty etapu 10 opisują przebiegi z Feeder YOLO.
-
-**Przeglądanie.** Otwórz `13_experiments.ipynb`. Filtry dotyczą aktywnych wersji. `NAME` oraz opcjonalny numer `VERSION` otwierają kartę, pliki i historię. `COMPARE` przyjmuje nazwy zgodnych eksperymentów. Notatki i przywrócenie wersji zapisują się w indeksie. W sekcji importu najpierw obejrzyj tabelę wykrytych źródeł, potem wpisz wybrane ścieżki i nazwy w `IMPORT`. Data rejestracji importu jest oddzielona od daty oryginalnego przebiegu. Brakujące informacje w JSON mają wartość `null`.
-
-## Podział danych do treningu
-
-Uruchom `python pipelines/podzial_danych_treningowych.py`. Strona zarządza
-nazwanymi wersjami zbiorów w `data/metadata/datasets.json`. Przeciąganie
-kafelków zmienia szkic; zapis wymaga przejrzenia zmian i potwierdzenia.
-Wybierz nazwę i wersję zbioru w notebooku. Ocena pozwala niezależnie wybrać
-model i zbiór. Zapisane wyniki pojawiają się w zakładce Eksperymenty zbioru.
-Walidacja krzyżowa pozostaje osobnym wariantem w `05_pig_train.ipynb`.
-Szczegóły: [README](../README.md#zbiory-trening-i-porównanie-modeli).
+Dotychczasowe wyniki pozostają w swoich katalogach. Historyczne manifesty bez sum
+kontrolnych mają ograniczone możliwości sprawdzenia zmian; nowe eksporty zapisują
+sumy zdjęć i wycinków. Trening informuje o odczytaniu starszego formatu.

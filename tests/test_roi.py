@@ -1,7 +1,7 @@
 """Sprawdzamy logikę selektora i funkcji extract_frames bez otwierania okien ani bazy."""
 import pytest
 
-from pipelines import roi as video
+from pipelines.dane import roi as video
 
 
 class Recording(dict):

@@ -1,7 +1,7 @@
 """Ręczna adnotacja paśnika na klatkach z zatwierdzonymi etykietami świń.
 
-Uruchom w PyCharm lub: python -m pipelines.04_annotate_feeder rec_0002
-Popraw zapisane klatki: python -m pipelines.04_annotate_feeder rec_0002 --edytuj-zapisane
+Uruchom w PyCharm lub: python -m pipelines.anotacje.04_annotate_feeder rec_0002
+Popraw zapisane klatki: python -m pipelines.anotacje.04_annotate_feeder rec_0002 --edytuj-zapisane
 Strzałki przeglądają klatki. Enter zatwierdza klatkę w sesji.
 Zapis nagrania wymaga zatwierdzenia wszystkich klatek.
 Plik feeder/labels/<klatka>.txt zawiera ramki świń i od zera do dwóch ramek Feeder.

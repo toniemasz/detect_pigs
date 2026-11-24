@@ -178,7 +178,7 @@ def test_ambiguous_matches_are_not_treated_as_zero_confidence():
 
 
 def notebook_cells():
-    path = Path(__file__).resolve().parents[1] / 'xai_analysis.ipynb'
+    path = Path(__file__).resolve().parents[1] / 'pipelines/detekcja_swin/xai_analysis.ipynb'
     notebook = json.loads(path.read_text())
     assert notebook['nbformat'] == 4
     return {cell['id']: cell for cell in notebook['cells'] if cell['cell_type'] == 'code'}
