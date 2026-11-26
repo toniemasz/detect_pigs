@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from configs import settings
 from .io import absolute, atomic_write, digest, write_new
 from .recordings import canonical_id, read_registry, write_registry, missing_fields, source_signature, probe_video
+from services.huggingface import auto_sync
 
 def pending_recordings():
     return [ident for ident in read_registry()
@@ -302,6 +303,7 @@ def _extract(context, progress=None):
     verify_extraction(ident)
     if progress:
         progress(actual['total_frame_count'], actual['total_frame_count'], len(plan['frames']))
+    auto_sync()
     return {'recording_id': ident, 'frames': len(plan['frames']), 'already_complete': False}
 
 def get_frame_metadata(frame_id):

@@ -22,6 +22,7 @@ from services.feeder import saved_feeders
 from services.frames import extraction_folder
 from services.io import atomic_write, write_new
 from services.recordings import read_registry
+from services.huggingface import auto_sync
 
 
 RECORDING_IDS = []  # Pusta lista wybiera wszystkie nagrania z etykietami świń.
@@ -288,6 +289,7 @@ def save_recording(folder, labels, reference):
         atomic_write(destination / 'reference.json', json.dumps(reference) + '\n')
         if destination != folder:
             destination.rename(folder)
+        auto_sync()
 
 
 def annotate_recording(ident, approvals, edit_saved=False):

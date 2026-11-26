@@ -7,3 +7,5 @@ CLASS_NAME = 'pig'
 # Opis jest opcjonalny. Zero świń jest poprawną znaną wartością.
 REQUIRED_RECORDING_FIELDS = ('recording_date', 'farm', 'building', 'pen',
                              'camera', 'camera_position', 'recording_type', 'pig_count')
+
+HF_AUTO_SYNC = (DATA / ".hf_auto_sync").exists()

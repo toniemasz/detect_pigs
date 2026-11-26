@@ -9,6 +9,7 @@ from pathlib import Path
 from configs import settings
 from .errors import BatchOperationError
 from .io import absolute, atomic_write, video_folder
+from services.huggingface import auto_sync
 
 VIDEO_SUFFIXES = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm"}
 
@@ -99,6 +100,8 @@ def write_registry(records, *, expected=None):
         backup.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(path, backup)
     atomic_write(path, json.dumps(records, ensure_ascii=False, indent=2, allow_nan=False) + '\n')
+
+    auto_sync()
 
 
 def pipeline_records(records):

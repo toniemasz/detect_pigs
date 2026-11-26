@@ -16,6 +16,7 @@ from .feeder import export_feeder_labels
 from .frames import extraction_folder, read_extraction, verify_extraction
 from .io import atomic_write, digest
 from .recordings import file_identity, read_registry
+from services.huggingface import auto_sync
 
 
 TRAINING_DIR = settings.ROOT / 'results/training'
@@ -132,6 +133,7 @@ def save_dataset(name, split, targets, *, lighting='all', purpose='training', ex
             shutil.copy2(path, backup)
         catalog.setdefault(name, []).append(item)
         atomic_write(path, json.dumps(catalog, ensure_ascii=False, indent=2) + '\n')
+        auto_sync()
     return item
 
 

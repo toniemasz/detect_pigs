@@ -15,6 +15,7 @@ from .exports import export_manifests
 from .errors import BatchOperationError
 from .io import atomic_write, digest, write_new
 from .recordings import read_registry
+from services.huggingface import auto_sync
 
 # Tolerancja drobnych różnic na krawędzi w eksporcie; bez przycinania ramek.
 BOUNDARY_TOLERANCE = 5e-5
@@ -327,6 +328,7 @@ def import_annotations(source, *, confirmed=False, local_review=None):
     destination.parent.mkdir(parents=True, exist_ok=True)
     report['report_path'] = str(destination)
     write_new(destination, (json.dumps(report, ensure_ascii=False, indent=2) + '\n').encode('utf-8'))
+    auto_sync()
     issues = [entry for entry in report['details'] if entry['status'] in
               ('invalid', 'unmatched', 'conflict', 'invalid_existing')]
     if issues:
