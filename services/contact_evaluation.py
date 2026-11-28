@@ -9,7 +9,7 @@ from PIL import Image
 from ultralytics.utils.ops import xywh2xyxy
 
 from .contact import assign_contacts
-from .datasets import verify_dataset
+from .datasets import check_model_split, verify_dataset
 from .io import atomic_write, digest, write_new
 
 
@@ -115,25 +115,3 @@ def evaluate_frame(pigs, feeders, boxes, truth, methods=METHODS):
         tp = sum(i in matches and truth[matches[i]] for i in positives)
         counts.append((tp, len(positives) - tp, sum(truth) - tp))
     return counts
-
-
-def check_model_split(run, recordings, metadata, part):
-    """Ocena obejmuje kojce niewykorzystane do treningu, a test także do walidacji."""
-    import yaml
-    from .datasets import pen_key
-    from .recordings import read_registry
-
-    path = run / 'dataset/experiment.yaml'
-    if path.exists():
-        snapshot = yaml.safe_load(path.read_text())
-        split = snapshot['recordings']
-        trained_metadata = snapshot.get('recording_metadata') or read_registry()
-    else:
-        snapshot = yaml.safe_load((run / 'config.yaml').read_text())
-        split = snapshot['split']
-        trained_metadata = snapshot.get('recordings') or read_registry()
-    used = split['train'] + (split['val'] if part == 'test' else [])
-    pens = {pen_key(ident, trained_metadata) for ident in used}
-    overlap = [ident for ident in recordings if ident in used or pen_key(ident, metadata) in pens]
-    if overlap:
-        raise ValueError(f'{run.name}: brak niezależności oceny dla {", ".join(overlap)}.')

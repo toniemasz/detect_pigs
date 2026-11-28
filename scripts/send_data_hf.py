@@ -1,37 +1,15 @@
+"""Synchronizacja przyrostowa. Bez --apply wyświetla tylko plan."""
+import argparse
 from pathlib import Path
-from huggingface_hub import login, HfApi, logging
-from huggingface_hub.utils import enable_progress_bars
+import sys
 
-ROOT = Path(__file__).resolve().parents[1]
-DATA = ROOT / "data"
-REPO_ID = "toniemasz/pig_detect"
+if __package__ in (None, ''):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-logging.set_verbosity_info()
-enable_progress_bars()
+from services.huggingface import sync
 
-print("Logowanie...", flush=True)
-login()
 
-api = HfApi()
-
-print("Synchronizacja danych...", flush=True)
-
-result = api.upload_folder(
-    folder_path=DATA,
-    repo_id=REPO_ID,
-    repo_type="dataset",
-    allow_patterns=[
-        "frames/**",
-        "metadata/*.json"
-    ],
-    ignore_patterns=[
-        "*.lock",
-        "*.tmp",
-        ".DS_Store",
-        "**/.DS_Store"
-    ],
-    commit_message="Synchronizacja danych i metadanych"
-)
-
-print("Synchronizacja zakończona!", flush=True)
-print(result)
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--apply', action='store_true')
+    print(sync(dry_run=not parser.parse_args().apply, push_only=True))

@@ -236,9 +236,11 @@ def test_notebook_train_and_resume_use_saved_dataset(source, monkeypatch):
     notebook = read(Path(__file__).resolve().parents[1] / 'pipelines/detekcja_swin/05_trening_zwykly.ipynb')
     code = {c['id']: ''.join(c['source']) for c in notebook['cells'] if c['cell_type'] == 'code'}
     scope = {}
+    datasets.save_dataset('fixture', SPLIT, {'train': 40, 'val': 30, 'test': 30})
+    monkeypatch.setenv('WANDB_MODE', 'disabled')
     exec(code['setup'], scope)
-    scope.update(NAME=run.name, SPLIT=SPLIT, MODEL=str(source_model), RUN=run, DEVICE='cpu',
-                 PARAMETERS={'epochs': 2}, RESUME=False)
+    scope.update(NAME=run.name, DATASET_NAME='fixture', DATASET_VERSION=1, MODEL=str(source_model),
+                 RUN=run, DEVICE='cpu', PARAMETERS={'epochs': 2}, MODE='new', HF_EVERY=0)
     exec(code['new'], scope)
     data = run / 'dataset/dataset.yaml'
     assert model.train.call_args.kwargs['data'] == str(data)
@@ -249,15 +251,15 @@ def test_notebook_train_and_resume_use_saved_dataset(source, monkeypatch):
     (run / 'weights').mkdir()
     (run / 'weights/last.pt').write_bytes(b'fixture')
     model.ckpt = {'optimizer': {}, 'epoch': 1, 'train_args': {'save_dir': str(run), 'data': str(data)}}
-    scope['RESUME'] = True
-    exec(code['resume'], scope)
-    model.train.assert_called_with(resume=True, data=str(data), device='cpu')
+    scope['MODE'] = 'resume'
+    exec(code['new'], scope)
+    model.train.assert_called_with(resume=True, data=str(data), save_dir=str(run), device='cpu')
     model.ckpt['train_args']['save_dir'] = str(source / 'different_run')
     with pytest.raises(ValueError, match='innego eksperymentu'):
-        exec(code['resume'], scope)
+        exec(code['new'], scope)
     model.ckpt['optimizer'] = None
     with pytest.raises(ValueError, match='wznowienie'):
-        exec(code['resume'], scope)
+        exec(code['new'], scope)
     assert model.train.call_count == 2 and not (run / '.training.lock').exists()
 
 

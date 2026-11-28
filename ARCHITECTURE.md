@@ -36,12 +36,14 @@ Tracking i XAI są osobnymi odgałęzieniami; nie są wymagane do treningu.
 | `recordings.py`, `frames.py` | Rejestr nagrań, ekstrakcja, wznowienie i weryfikacja klatek. |
 | `exports.py`, `annotations.py`, `pig_review.py` | Manifesty eksportu, kontrolowany import i ręczne decyzje o ramkach. |
 | `datasets.py` | Niezmienne wersje zbiorów, podział całych nagrań, CV według kojców i kontrola sum danych. |
-| `training.py` | Nowy trening, wznowienie i ocena checkpointów. Wywołania YOLO pozostają widoczne w notebookach. |
+| `training.py` | Tryby new/resume/finetune, odtwarzanie checkpointów i ocena best.pt. Wywołania YOLO pozostają widoczne w notebookach. |
 | `evaluation.py`, `xai.py` | Porównanie detekcji z etykietami i wyjaśnianie wyników. |
 | `video.py` | Odczyt nagrań i obsługa modeli do predykcji/śledzenia. |
 | `feeder.py`, `contact.py`, `contact_evaluation.py` | Paśniki i kontakt świnia–paśnik. |
 | `eating.py`, `eating_evaluation.py` | Przypadki i klasyfikacja zachowania przy paśniku. |
-| `experiments.py` | Wybór zapisywanych wyników, wersje kart i indeks eksperymentów. |
+| `huggingface.py` | Przyrostowa synchronizacja danych i wyników, kontrola sum i konfliktów, publikacja checkpointów. |
+| `wandb_tracking.py` | Prywatny projekt W&B, historia metryk, oceny i import archiwalnych wyników. |
+| `experiments.py` | Dostęp do historycznych kart, lokalnych materiałów i wyników dla panelu podziału danych. |
 | `io.py`, `errors.py` | Zapis plików, sumy kontrolne, blokada treningu i błędy operacji. |
 
 ## Niezmienność danych
@@ -54,7 +56,7 @@ CV rotuje kojce z train + val, pozostawiając test poza rotacją.
 
 Organizacja katalogów kodu nie zmienia klatek, wag, podziałów ani zapisanych wyników.
 Historyczne karty zachowują dawne nazwy notebooków jako informację o pochodzeniu.
-Obsługa treningu zdalnego pozostaje osobnym, niewdrożonym etapem.
+Pochodzenie nowego treningu jest w `model.yaml`, historia epok w `results.csv`, a końcowa walidacja i stan w `outcome.json`. Checkpointy zachowują ID runu W&B.
 
 Instrukcje uruchamiania: [README](README.md), [pipeline’y](docs/PIPELINES.md),
 [trening](docs/TRAINING.md), [dane](docs/DATA_MANAGEMENT.md).

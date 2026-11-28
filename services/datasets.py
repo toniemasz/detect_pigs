@@ -3,6 +3,7 @@ from contextlib import contextmanager
 import hashlib
 import json
 import re
+import shutil
 from itertools import combinations
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -78,7 +79,7 @@ def capture_samples(ids):
 def save_dataset(name, split, targets, *, lighting='all', purpose='training', expected_version=0):
     """Każdy zapis tworzy niezmienną wersję; poprzednie pozostają w katalogu."""
     from datetime import datetime, timezone
-    from fcntl import flock, LOCK_EX
+    from filelock import FileLock
     import shutil
 
     if not re.fullmatch(r'[\w-][\w. -]{0,99}', name) or name.endswith(('.', ' ')):
@@ -104,8 +105,7 @@ def save_dataset(name, split, targets, *, lighting='all', purpose='training', ex
     samples = capture_samples(ids)
     path = settings.DATA / 'metadata/datasets.json'
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.with_suffix('.lock').open('a') as lock:
-        flock(lock, LOCK_EX)
+    with FileLock(path.with_suffix('.lock')):
         catalog = dataset_catalog()
         versions = catalog.get(name, [])
         if len(versions) != expected_version:
@@ -387,12 +387,18 @@ def write_detection_dataset(run, dataset, split, *, feeder=False, purpose='train
                                  f'w zbiorze {dataset["name"]}, wersja {dataset["version"]}. '
                                  'Uzupełnij anotacje i zapisz nową wersję zbioru na stronie.')
             for sample in samples:
-                image = settings.ROOT / sample['image']
+                image = settings.ROOT / sample['image'].replace('\\', '/')
                 if digest(image) != sample['image_sha256']:
                     raise ValueError(f'{image.name}: obraz zmienił się od zapisania wersji zbioru.')
                 if seen.setdefault(sample['image_sha256'], part) != part:
                     raise ValueError(f'Identyczny obraz występuje w różnych częściach: {image.name}')
-                (images / image.name).symlink_to(image)
+                target = images / image.name
+                try:
+                    target.symlink_to(image)
+                except OSError as exc:
+                    if getattr(exc, 'winerror', None) != 1314:
+                        raise
+                    shutil.copyfile(image, target)
                 content = sample[label_key].encode('utf-8')
                 (labels / image.with_suffix('.txt').name).write_bytes(content)
                 rows.append((f'./images/{part}/{image.name}', sample['image_sha256'], hashlib.sha256(content).hexdigest()))
@@ -407,7 +413,7 @@ def write_detection_dataset(run, dataset, split, *, feeder=False, purpose='train
     return folder / 'dataset.yaml'
 
 
-def prepare_dataset(name, *, dataset_name='jasne_v1', dataset_version=None, feeder=False, validation_fold=None):
+def prepare_dataset(name, *, dataset_name='jasne_v1', dataset_version=None, feeder=False, validation_fold=None, annotated_only=False):
     """Przygotuj trening z konkretnej wersji wybranego zbioru."""
     if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]*', name):
         raise ValueError('Nazwa eksperymentu może zawierać litery, cyfry, myślniki i podkreślenia.')
@@ -417,6 +423,10 @@ def prepare_dataset(name, *, dataset_name='jasne_v1', dataset_version=None, feed
         raise FileExistsError(f'{run}: wybierz nową nazwę albo wznów istniejący trening.')
     dataset = load_dataset(dataset_name, dataset_version)
     split = training_split(dataset_name, dataset['version'])
+    if feeder and annotated_only:
+        split = {part: [ident for ident in ids if any(sample.get('feeder_label') is not None
+                      for sample in dataset['samples'][ident])] for part, ids in split.items()}
+        validate_split(split, dataset['recording_metadata'])
     if validation_fold is not None:
         if feeder:
             raise ValueError('Rotacja kojców dotyczy osobnego notebooka walidacji krzyżowej świń.')
@@ -447,29 +457,38 @@ def selected_dataset(dataset_name, dataset_version, part, *, feeder=False):
         yield run
 
 
-def check_evaluation_overlap(model_run, dataset_name, dataset_version, part):
-    """Nie przedstawiaj danych treningowych modelu jako niezależnej ewaluacji."""
-    model_run = Path(model_run)
-    path = model_run / 'dataset/experiment.yaml'
+def training_history(run):
+    """Podziały widziane przez model i jego przodków podczas fine-tuningu."""
+    run = Path(run)
+    path = run / 'dataset/experiment.yaml'
     if path.is_file():
-        snapshot = yaml.safe_load(path.read_text())
-        trained = snapshot['recordings']
-        model_records = snapshot.get('recording_metadata') or read_registry()
-    elif (model_run / 'config.yaml').is_file():
-        snapshot = yaml.safe_load((model_run / 'config.yaml').read_text())
-        trained = snapshot['split']
-        model_records = snapshot.get('recordings') or read_registry()
+        snapshot = yaml.safe_load(path.read_text(encoding='utf-8'))
+        split = snapshot['recordings']
+        records = snapshot.get('recording_metadata') or read_registry()
+    elif (run / 'config.yaml').is_file():
+        snapshot = yaml.safe_load((run / 'config.yaml').read_text(encoding='utf-8'))
+        split = snapshot['split']
+        records = snapshot.get('recordings') or read_registry()
     else:
-        raise ValueError(f'{model_run}: brak informacji o danych treningowych; nie można potwierdzić niezależności oceny.')
+        raise ValueError(f'{run}: brak informacji o danych treningowych.')
+    path = run / 'model.yaml'
+    info = yaml.safe_load(path.read_text(encoding='utf-8')) if path.exists() else {}
+    return [*info.get('lineage', []), dict(recordings=split, recording_metadata=records)]
+
+
+def check_model_split(run, recordings, metadata, part):
+    for item in training_history(run):
+        split = item['recordings']
+        used = split['train'] + (split['val'] if part == 'test' else [])
+        pens = {pen_key(ident, item['recording_metadata']) for ident in used}
+        overlap = [ident for ident in recordings if ident in used or pen_key(ident, metadata) in pens]
+        if overlap:
+            raise ValueError(f'{run}: brak niezależności oceny dla {", ".join(overlap)}.')
+
+
+def check_evaluation_overlap(model_run, dataset_name, dataset_version, part):
     dataset = load_dataset(dataset_name, dataset_version)
-    evaluated = dataset['recordings'][part]
-    used = trained['train'] + (trained['val'] if part == 'test' else [])
-    overlap = set(evaluated) & set(used)
-    pens = {pen_key(i, model_records) for i in used}
-    overlap.update(i for i in evaluated if pen_key(i, dataset['recording_metadata']) in pens)
-    if overlap:
-        raise ValueError(f'Ocena nie jest niezależna: {", ".join(sorted(overlap))} lub ich kojce '
-                         'uczestniczyły w treningu' + (' / doborze modelu.' if part == 'test' else '.'))
+    check_model_split(model_run, dataset['recordings'][part], dataset['recording_metadata'], part)
 
 
 def verify_dataset(run):

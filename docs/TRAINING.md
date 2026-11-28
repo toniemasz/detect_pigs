@@ -1,88 +1,64 @@
-# Trening na zapisanej wersji zbioru
+# Trening YOLO i eksperymenty
 
-## Przygotowanie
-
-Używaj środowiska projektu z Pythonem 3.11–3.13. Przy pierwszej instalacji,
-z katalogu głównego: `python -m pip install -e ".[train,annotate,notebook]"`.
-W PyCharm i notebookach wybierz ten sam interpreter. Nie instaluj pakietów ponownie,
-jeśli środowisko już działa.
-
-Podział nagrań zmieniaj tylko na stronie:
+W katalogu projektu zainstaluj środowisko dla Pythona 3.11–3.13. Opcjonalny dodatek `wandb` służy do publikowania metryk.
 
 ```sh
-python pipelines/dane/podzial_danych_treningowych.py
+python -m pip install -e ".[train,annotate,notebook,wandb]"
 ```
 
-Zapis tworzy nową wersję zbioru. Po poprawieniu etykiet zapisz nową wersję bez
-przesuwania nagrań. Stara wersja nadal wskazuje dawne etykiety i klatki.
+## Wybór treningu
 
-## Detekcja świń
+| Zadanie | Notebook | Dane |
+|---|---|---|
+| Detekcja świń | [05_trening_zwykly](../pipelines/detekcja_swin/05_trening_zwykly.ipynb) | Wskazana nazwa i wersja zbioru. |
+| CV świń | [05_pig_train](../pipelines/detekcja_swin/05_pig_train.ipynb) | Rotacja całych kojców z train i val. Każdy fold ma osobny run. |
+| Detekcja paśników | [09_feeder_train](../pipelines/detekcja_pasnikow/09_feeder_train.ipynb) | Nagrania z oznaczeniami paśnika w zamrożonej wersji. Tabela pokazuje ich pokrycie. |
+| Klasyfikacja jedzenia | [03_eating_train](../pipelines/kontakt_i_jedzenie/03_eating_train.ipynb) | Eksport z notebooka 02. Każdy wariant ma własne wagi i historię. |
+| Krzywa uczenia | [learning_curve](../pipelines/detekcja_swin/learning_curve.ipynb) | Kolejne wielkości części treningowej tego samego eksperymentu. |
 
-Otwórz [05_trening_zwykly.ipynb](../pipelines/detekcja_swin/05_trening_zwykly.ipynb).
-Wybierz `DATASET_NAME`, `DATASET_VERSION`, wolną nazwę `NAME`, model startowy,
-urządzenie i parametry. Dla nowego treningu ustaw `RESUME = False`.
-Nie zmieniaj istniejącej nazwy treningu, aby uruchomić inny zbiór.
+Ustawienia modelu i urządzenia znajdują się na początku notebooka. Podział nagrań i nową wersję etykiet zapisujesz na stronie `pipelines/dane/podzial_danych_treningowych.py`. Samo przygotowanie zbioru świń można uruchomić poleceniem `python -m pipelines.dane.prepare_dataset nowy_trening --dataset jasne_v1 --version 1`.
 
-Notebook pokazuje podział, przygotowuje dane, bezpośrednio wywołuje `model.train()`
-i wyświetla metryki. Wagi startowe są wskazywane względem `settings.ROOT`,
-więc położenie notebooka nie zmienia wyboru lokalnego pliku.
+| MODE | Wagi | Tożsamość eksperymentu |
+|---|---|---|
+| `new` | Model startowy wskazany w notebooku | Nowy katalog i ID W&B. |
+| `resume` | `weights/last.pt` ze stanem optymalizatora i numerem epoki | Ten sam katalog, zbiór i ID. Konfiguracja uczenia pochodzi z checkpointu. |
+| `finetune` | Lokalne wagi wcześniejszego treningu. Dla detekcji podaj ścieżkę do wag eksperymentu z zapisanym podziałem. Dla klasyfikacji ustaw `PARENT`. | Nowy katalog i ID. Sprawdzana jest rozłączność danych oceny z danymi modeli źródłowych. |
 
-```text
-results/training/<NAME>/
-├── dataset/
-│   ├── dataset.yaml
-│   ├── experiment.yaml
-│   ├── train.txt, val.txt, test.txt     # obecne części
-│   ├── images/<część>/                # odwołania do klatek
-│   └── labels/<część>/                # zamrożone etykiety
-├── model.yaml
-├── args.yaml
-├── results.csv
-└── weights/{best,last}.pt
-```
+W CV `MODE = None` automatycznie wybiera nowy trening lub wznowienie dla każdego foldu. Można też wskazać tryb jawnie. Dla zakończonych wag, z których YOLO usunęło optymalizator, kolejnym treningiem jest `finetune`.
 
-`verify_dataset()` sprawdza listy, konfigurację i sumy plików przed użyciem.
-Nie przenoś ani nie zastępuj zdjęć źródłowych wskazanych przez dataset.
+## Checkpointy i drugi komputer
 
-## Wznowienie
+`HF_EVERY = 0` oznacza trening lokalny. Wartość dodatnia, np. `5`, włącza publikację po pierwszej epoce, co pięć epok oraz po końcowej walidacji. Wymaga dostępu do prywatnego datasetu `toniemasz/pig_detect` i uprawnień zapisu wyników. Wagi obu klasyfikatorów trafiają do oddzielnych katalogów wariantów. Wspólny `experiment.json` opisuje ich pochodzenie. Program sprawdza wersję zdalnego katalogu przed zapisem. Znacznik `completed.txt` powstaje w tym samym commicie co wyniki końcowe.
 
-`RESUME = True` korzysta z podziału zapisanego w katalogu treningu i `last.pt`.
-Checkpoint musi zawierać stan umożliwiający kontynuację i pochodzić z tego treningu.
-Zmiana anotacji w bieżących plikach nie zmienia snapshotu starego przebiegu.
-Wznowienie nie jest sposobem na podmianę datasetu — nowy zbiór wymaga nowego treningu.
+1. Na drugim komputerze lub w Colabie przygotuj środowisko projektu. Dla detekcji pobierz klatki i katalog wersji, np. `hf.download_data(revision="SHA_DANYCH")` po `from services import huggingface as hf`. Pobieranie sprawdza rozmiary i sumy plików. Identyczne pliki zostają pominięte.
+2. Dla klasyfikacji udostępnij ten sam eksport z manifestem i wycinkami. Ustaw lokalne `DATASET`. Checkpoint HF zawiera wyniki treningu. Wycinki są częścią osobnego eksportu.
+3. Wybierz tę samą nazwę treningu, `MODE = 'resume'` i dodatnie `HF_EVERY`. Przy braku lokalnego katalogu notebook odtwarza checkpoint z konkretnej rewizji. Detekcja ponownie buduje obrazy i etykiety z zapisanej wersji oraz porównuje listy i sumy. Przy istniejącym katalogu używany jest lokalny checkpoint.
+4. Jeśli chcesz kontynuować lokalnie bez dalszych wysyłek, wywołaj najpierw `restore_training(RUN)` z `services.training` w pustym miejscu docelowym, potem ustaw `HF_EVERY = 0`. W Colabie zadbaj o zachowanie lokalnego katalogu wyników przed utratą runtime.
 
-## Osobny wariant CV
+Historia sprzed tej zmiany może nie zawierać wspólnego manifestu klasyfikacji lub snapshotu odtwarzalnego z zamrożonych danych. Taki przebieg można nadal otworzyć w oryginalnym środowisku, zaimportować jego metryki lub użyć zachowanych wag.
 
-[05_pig_train.ipynb](../pipelines/detekcja_swin/05_pig_train.ipynb) rotuje całe kojce
-z puli train + val. Test jest stały. Każdy przebieg otrzymuje osobny katalog
-`<NAME>_fold_<numer>`. CV nie przepisuje przydziałów w katalogu zbiorów.
-Przegląd pominiętych anotacji z takimi modelami uruchamia
-[06_02](../pipelines/anotacje/06_02_pig_annotation_review.ipynb).
+## Prywatny projekt Weights & Biases
 
-## Ocena i zapis wyników
+W środowisku procesu notebooka ustaw `WANDB_ENTITY` na właściciela projektu i `WANDB_API_KEY` na jego klucz. W Colabie możesz pobrać klucz z Secrets. Integracja używa hostowanego W&B i projektu `detect_pigs`. Przy pierwszym połączeniu sprawdza widoczność projektu lub żąda utworzenia prywatnego projektu. Błąd połączenia lub brak potwierdzenia prywatności pozostawia metryki lokalnie.
 
-[06_pig_evaluate.ipynb](../pipelines/detekcja_swin/06_pig_evaluate.ipynb) pozwala
-wybrać niezależnie model oraz zbiór, wersję i część. Kontroluje rozłączność kojców;
-test nie może pokrywać się również z walidacją modelu.
-[06_01](../pipelines/detekcja_swin/06_01_pig_errors.ipynb) pokazuje wybraną liczbę zdjęć z błędami.
+Grupy `pig`, `feeder` i `eating` odpowiadają zadaniom. Model startowy, SHA wag, Git commit, wersja i sumy zbioru oraz parametry trafiają do konfiguracji. `hf_catalog_revision` wskazuje rewizję zweryfikowaną względem lokalnego katalogu danych. Może być pusta dla lokalnej kopii o niepotwierdzonym pochodzeniu. Po udanej publikacji checkpointu w podsumowaniu pojawia się link do wyników na HF.
 
-`SAVE_MODE` ma wartości `ask`, `save`, `none`. `KEEP` określa wybrane grupy wyników.
-Checkpointy pozostają w katalogu treningu. Karty wybranych eksperymentów trafiają
-do `results/experiments/`. Porównuj modele na tej samej wersji zbioru oceny.
+| Wynik | Znaczenie |
+|---|---|
+| Historia epok | Liczbowe kolumny YOLO z `results.csv`, z numerem epoki jako krokiem W&B. |
+| `last_epoch/*` | Ostatni zapisany wiersz historii. |
+| `best/val/*` | Metryki końcowej walidacji `best.pt`. |
+| `evaluation/*` | Odrębna ocena na wskazanej wersji danych i części val lub test. |
+| `status`, `training_seconds`, `device`, `hardware` | Stan lokalnej sesji, łączny zarejestrowany czas i użyte urządzenie. |
 
-## Pozostałe zadania
-
-- [Detekcja paśników](../pipelines/detekcja_pasnikow/): ten sam katalog nazwanych
-  zbiorów, ale wymagane są zamrożone etykiety paśników; wyniki w `results/feeder_detection/`.
-- [Jedzenie](../pipelines/kontakt_i_jedzenie/): najpierw eksport zatwierdzonych
-  przypadków w `02_eating_dataset.ipynb`, potem trening na zapisanym manifeście.
-  Wyniki w `results/eating_classification/`.
-
-Samo przygotowanie danych detekcji bez treningu:
+`WANDB_MODE=offline` lub `disabled` pozostawia dane do późniejszej publikacji w zwykłych plikach YOLO. Taki sam przebieg działa bez instalacji W&B. Po przywróceniu trybu `online` i konfiguracji konta zsynchronizuj konkretny katalog. Import korzysta z następnego kroku istniejącego runu, więc można go ponowić.
 
 ```sh
-python -m pipelines.dane.prepare_dataset nowy_eksperyment --dataset jasne_v1 --version 1
+python -m services.wandb_tracking results/training/detekcja_jasne_01
 ```
 
-Trening zdalny nie jest jeszcze zaimplementowany. Ta reorganizacja nie zmienia
-parametrów treningów ani zawartości istniejących wyników.
+Polecenie przyjmuje również plik historycznej karty `results/experiments/.../result/experiment.json`. Dla archiwalnego treningu warto wskazać jego oryginalny katalog z `results.csv`, aby zaimportować wszystkie dostępne epoki. Historyczne wyniki mają deterministyczny ID oparty na ścieżce względem `results/`. Import zostawia oryginalne pliki na miejscu. W notebooku 13 można też obejrzeć stare karty, ich wersje, porównania i lokalne materiały z predykcji. Panel zbiorów pokazuje karty oraz lokalne wyniki nowych treningów.
+
+Do W&B trafiają metryki i konfiguracja. Callback Ultralytics publikujący obrazy i wagi zostaje wyłączony dla prowadzonego treningu. Ten przepływ notebookowy obsługuje jeden proces treningowy i jedno urządzenie.
+
+Dokumentacja dostawcy obejmuje konfigurację runów, wznawianie i śledzenie eksperymentów w planie Free. [W&B SDK](https://docs.wandb.ai/models/ref/python/functions/init) · [Wznawianie runów](https://docs.wandb.ai/models/runs/resuming) · [Cennik](https://wandb.ai/site/pricing)

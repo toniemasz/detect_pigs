@@ -13,6 +13,8 @@ from huggingface_hub import CommitOperationAdd, HfApi, login as hf_login, snapsh
 from huggingface_hub.utils import HfHubHTTPError
 from filelock import FileLock
 
+from .io import digest, write_json
+
 REPO_ID = os.environ.get('HF_DATASET_REPO', 'toniemasz/pig_detect')
 BRANCH = 'main'
 ROOT = Path(__file__).resolve().parents[1]
@@ -53,8 +55,7 @@ def inventory(output=REPORT):
         ],
     }
     output = Path(output)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(json.dumps(report, indent=2), encoding='utf-8')
+    write_json(output, report)
     print(f'{len(files)} plików, rewizja: {revision}')
     print(f'Raport: {output}')
     return report
@@ -66,7 +67,10 @@ def login(token=None):
 
 def is_result(value):
     path = PurePosixPath(value)
-    if set(path.parts[:-1]) & {'cache', '.cache', 'images', 'labels', 'previous', 'pig_only', 'pig_feeder'}:
+    if set(path.parts[:-1]) & {'cache', '.cache', 'images', 'labels', 'previous', 'wandb', 'datasets', 'crops'}:
+        return False
+    if any(parent in {'pig_only', 'pig_feeder'} and child in {'train', 'val', 'test'}
+           for parent, child in zip(path.parts, path.parts[1:])) and path.name not in {'metrics.yaml', 'metrics.json'}:
         return False
     if any(part.startswith('.') or part.lower() in {'secrets', 'credentials', 'tokens', 'backups'} for part in path.parts):
         return False
@@ -93,8 +97,7 @@ def same_file(path, remote):
     lfs = getattr(remote, 'lfs', None)
     if lfs is not None:
         sha256 = lfs.get('sha256') if isinstance(lfs, dict) else lfs.sha256
-        with path.open('rb') as stream:
-            return hashlib.file_digest(stream, 'sha256').hexdigest() == sha256
+        return digest(path) == sha256
     checksum = hashlib.sha1(f'blob {remote.size}\0'.encode())
     with path.open('rb') as stream:
         for chunk in iter(lambda: stream.read(1024 * 1024), b''):
@@ -194,25 +197,22 @@ def data_status(data_root=None, *, output=None, revision=BRANCH):
                   import_archives_for_review=archives, excluded_local=excluded,
                   excluded_remote=sorted(path for path in all_remote if path.startswith(
                       ('frames/', 'metadata/', 'imports/', 'exports/')) and not is_data(path)))
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with NamedTemporaryFile(mode='w', encoding='utf-8', dir=output.parent, delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
-            json.dump(report, stream, indent=2, ensure_ascii=False)
-        except BaseException:
-            stream.close()
-            temporary.unlink(missing_ok=True)
-            raise
-    try:
-        os.replace(temporary, output)
-    finally:
-        temporary.unlink(missing_ok=True)
+    write_json(output, report)
     print(f'Rewizja: {sha}')
     for key, count in report['counts'].items():
         print(f'{key}: {count}')
     print(f'Paczki ZIP importu do sprawdzenia: {len(archives)}')
     print(f'Raport: {output}')
     return report
+
+
+def download_classifier_info(experiment, destination, revision):
+    parent = PurePosixPath(_result_prefix(experiment)).parent
+    name = (parent / 'experiment.json').as_posix()
+    sha, files = remote_files(revision)
+    if name not in files:
+        raise FileNotFoundError(f'Brak wspólnych metadanych wariantów: {name}')
+    _download({name: files[name]}, sha, destination, prefix='results/')
 
 
 def _result_prefix(experiment):
@@ -299,7 +299,10 @@ def download_data(data_root=None, *, revision=BRANCH, recordings=None,
         and p.split('/')[0] in folders
         and (selected is None or not p.startswith('frames/') or p.split('/')[1] in selected)
     }
-    return _download(files, sha, root, overwrite=overwrite)
+    destination = _download(files, sha, root, overwrite=overwrite)
+    if 'metadata/datasets.json' in files:
+        _record_catalog(destination, sha)
+    return destination
 
 
 def download_results(experiment=None, *, results_root=None, revision=BRANCH, overwrite=False):
@@ -414,7 +417,8 @@ def training_status(experiment, *, revision=BRANCH):
     return dict(status=status, revision=sha)
 
 
-def upload_checkpoint(run, experiment, *, completed=False, dry_run=True, expected_revision=None):
+def upload_checkpoint(run, experiment, *, completed=False, dry_run=True, expected_revision=None,
+                      previous_revision=None):
     """Wyślij spójny checkpoint po zakończeniu zapisu przez YOLO. Jeden writer na trening."""
     prefix = _result_prefix(experiment)
     root = Path(run).resolve(strict=True)
@@ -425,9 +429,22 @@ def upload_checkpoint(run, experiment, *, completed=False, dry_run=True, expecte
     if any(local[prefix + name].stat().st_size == 0 for name in required):
         raise ValueError('Pusty plik checkpointu lub wyników.')
     sha, remote = remote_files()
+    if previous_revision is not None and expected_revision is None:
+        expected_revision = sha
     if prefix + 'completed.txt' in remote:
         raise RuntimeError('Trening został już oznaczony jako zakończony.')
-    allowed = {prefix + name for name in required}
+    if previous_revision and previous_revision != sha:
+        _, previous = remote_files(previous_revision)
+        for name in set(remote) | set(previous):
+            if name.startswith(prefix) and getattr(remote.get(name), 'blob_id', None) != getattr(previous.get(name), 'blob_id', None):
+                raise RuntimeError(f'Inny proces zmienił wyniki {experiment}.')
+    if str(experiment).removeprefix('results/').startswith('eating_classification/training/') and root.name in {'pig_only', 'pig_feeder'}:
+        parent = _destination(root.parent, 'experiment.json')
+        if parent.is_file():
+            local[str(PurePosixPath(prefix).parent / 'experiment.json')] = parent
+    if (root / '.restored.json').exists() and prefix + 'dataset/dataset.yaml' in remote:
+        local.pop(prefix + 'dataset/dataset.yaml', None)
+    allowed = {prefix + name for name in (*required, 'outcome.json')}
     replace = allowed & local.keys() & remote.keys()
     extra = {prefix + 'completed.txt': b'OK\n'} if completed else None
     return _publish(local, remote, sha, dry_run=dry_run, replace=replace,
@@ -435,30 +452,81 @@ def upload_checkpoint(run, experiment, *, completed=False, dry_run=True, expecte
                     message=f'Checkpoint: {experiment}')
 
 
-def checkpoint_callback(experiment, *, every=5):
-    """Callback Ultralytics: po pierwszej epoce i co every epok; synchronizuje blokująco."""
+def checkpoint_callback(experiment, *, every=5, previous_revision=None):
     if type(every) is not int or every < 1:
         raise ValueError('every musi być dodatnią liczbą całkowitą.')
 
-    def callback(trainer):
+    def publish(trainer, completed=False):
+        nonlocal previous_revision
         epoch = trainer.epoch + 1
-        if epoch == 1 or epoch % every == 0:
-            try:
-                plan = upload_checkpoint(trainer.save_dir, experiment)
-                upload_checkpoint(trainer.save_dir, experiment, dry_run=False,
-                                  expected_revision=plan['revision'])
-            except HfHubHTTPError as exc:
-                code = getattr(exc.response, 'status_code', None)
-                if code not in {408, 429, 500, 502, 503, 504}:
-                    raise
-                warnings.warn(f'Nie wysłano checkpointu z epoki {epoch} (HTTP {code}). Następna zaplanowana próba użyje aktualnego checkpointu.', RuntimeWarning)
-            except (ConnectionError, TimeoutError) as exc:
-                warnings.warn(f'Nie wysłano checkpointu z epoki {epoch}: {type(exc).__name__}.', RuntimeWarning)
-    return callback
+        if not completed and epoch != 1 and epoch % every:
+            return
+        from httpx import TransportError
+        try:
+            if previous_revision is None:
+                previous_revision = training_status(experiment)['revision']
+            report = upload_checkpoint(trainer.save_dir, experiment, completed=completed, dry_run=False,
+                                       previous_revision=previous_revision)
+        except HfHubHTTPError as exc:
+            if getattr(exc.response, 'status_code', None) not in {408, 429, 500, 502, 503, 504}:
+                raise
+            warnings.warn(f'Checkpoint pozostał lokalnie: {exc}')
+            return
+        except (ConnectionError, TimeoutError, TransportError) as exc:
+            warnings.warn(f'Checkpoint pozostał lokalnie: {type(exc).__name__}')
+            return
+        previous_revision = report['revision']
+        write_json(Path(trainer.save_dir) / '.hf_checkpoint.json',
+                   dict(revision=previous_revision, url=result_url(experiment, previous_revision)))
 
-def file_hash(path):
-    with path.open("rb") as stream:
-        return hashlib.file_digest(stream, "sha256").hexdigest()
+    return publish
+
+
+def attach_checkpoints(model, run, experiment, mode, every):
+    if type(every) is not int or every < 1:
+        raise ValueError('checkpoint_every musi być dodatnią liczbą całkowitą lub 0.')
+    prefix = _result_prefix(experiment)
+    revision, remote = remote_files()
+    last = remote.get(prefix + 'weights/last.pt')
+    if prefix + 'completed.txt' in remote or (mode != 'resume' and any(p.startswith(prefix) for p in remote)):
+        raise FileExistsError(f'Zajęta nazwa treningu HF: {experiment}')
+    receipt = run / '.hf_checkpoint.json'
+    if mode == 'resume' and last and not same_file(run / 'weights/last.pt', last):
+        saved = json.loads(receipt.read_text()) if receipt.exists() else {}
+        if saved.get('revision') is None:
+            raise RuntimeError('Lokalny i zdalny checkpoint różnią się.')
+        revision = saved['revision']
+
+    publish = checkpoint_callback(experiment, every=every, previous_revision=revision)
+    model.add_callback('on_model_save', publish)
+    model.add_callback('on_train_end', lambda trainer: publish(trainer, completed=True))
+
+
+def result_url(experiment, revision):
+    from urllib.parse import quote
+    return f'https://huggingface.co/datasets/{REPO_ID}/tree/{revision}/' + quote(_result_prefix(experiment))
+
+
+def _record_catalog(root, revision):
+    write_json(root / '.hf_catalog.json', dict(repo_id=REPO_ID, revision=revision,
+               sha256=digest(root / 'metadata/datasets.json')))
+
+
+def catalog_revision(root, *, online=False):
+    root = Path(root)
+    receipt = root / '.hf_catalog.json'
+    catalog = root / 'metadata/datasets.json'
+    if receipt.is_file():
+        item = json.loads(receipt.read_text(encoding='utf-8'))
+        if item['repo_id'] == REPO_ID and catalog.is_file() and digest(catalog) == item['sha256']:
+            return item['revision']
+    if online and catalog.is_file():
+        api = HfApi()
+        sha = api.repo_info(REPO_ID, repo_type='dataset', revision=BRANCH).sha
+        files = api.get_paths_info(REPO_ID, 'metadata/datasets.json', repo_type='dataset', revision=sha)
+        if files and same_file(catalog, files[0]):
+            return sha
+    return None
 
 
 def sync(data_root=None, *, dry_run=True, push_only=False):
@@ -506,7 +574,7 @@ def sync(data_root=None, *, dry_run=True, push_only=False):
                     conflicts.append(name)
                     continue
 
-                local_changed = file_hash(source) != old["local"]
+                local_changed = digest(source) != old["local"]
                 remote_changed = target.blob_id != old["remote"]
 
                 if local_changed and not remote_changed:
@@ -578,19 +646,13 @@ def sync(data_root=None, *, dry_run=True, push_only=False):
 
             if item is not None and same_file(path, item):
                 new_state[name] = {
-                    "local": file_hash(path),
+                    "local": digest(path),
                     "remote": item.blob_id,
                 }
 
-        temporary = state_path.with_suffix(".tmp")
-        temporary.write_text(
-            json.dumps(
-                {"repo_id": REPO_ID, "files": new_state},
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        os.replace(temporary, state_path)
+        write_json(state_path, {"repo_id": REPO_ID, "files": new_state})
+        if 'metadata/datasets.json' in new_state:
+            _record_catalog(root, new_revision)
 
         return report
 
@@ -604,3 +666,16 @@ def auto_sync():
         return sync(dry_run=False, push_only=True)
     except Exception as exc:
         warnings.warn(f"Nie zsynchronizowano danych: {exc}")
+
+
+def download_snapshot(scope='data', *, experiment=None, revision=BRANCH, destination=None):
+    sha, files = remote_files(revision)
+    if scope == 'data' and experiment is None:
+        selected = {p: item for p, item in files.items() if p.startswith(('frames/', 'metadata/'))}
+    elif scope == 'results':
+        prefix = _result_prefix(experiment) if experiment else 'results/'
+        selected = {p: item for p, item in files.items() if p.startswith(prefix) and is_result(p)}
+    else:
+        raise ValueError('Wybierz data lub results.')
+    base = Path(destination) if destination else ROOT / 'data/.hf_snapshot'
+    return _download(selected, sha, base / sha / scope)

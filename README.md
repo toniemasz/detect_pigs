@@ -28,7 +28,7 @@ Po przeniesieniu otwartych notebooków zamknij stare karty i otwórz pliki z now
 W istniejących konfiguracjach Run wskaż nową ścieżkę skryptu.
 
 Logika pozostaje w `services/`. Katalogi `data/`, `results/`, lokalne wagi i historyczne
-pliki `.backup` zachowały swoje miejsca. Trening zdalny nie jest jeszcze wdrożony.
+pliki `.backup` zachowały swoje miejsca. Checkpointy HF umożliwiają wznowienie na drugim komputerze. Opcjonalny prywatny projekt W&B zbiera metryki treningów.
 
 Szczegóły: [mapa pipeline’ów](docs/PIPELINES.md), [trening](docs/TRAINING.md),
 [dane](docs/DATA_MANAGEMENT.md), [architektura](ARCHITECTURE.md).

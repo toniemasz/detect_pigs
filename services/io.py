@@ -1,9 +1,11 @@
 """Bezpieczny zapis plików, ścieżki i sumy kontrolne."""
 from contextlib import contextmanager
 import hashlib
+import json
 import os
 from pathlib import Path
 from uuid import uuid4
+from filelock import FileLock, Timeout
 from configs import settings
 
 def absolute(path):
@@ -37,6 +39,10 @@ def atomic_write(path, text):
     finally:
         temporary.unlink(missing_ok=True)
 
+def write_json(path, value):
+    atomic_write(path, json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False) + "\n")
+
+
 def write_new(path, content):
     """Nie nadpisuj istniejącego pliku; po przerwaniu sprawdź identyczność."""
     path = Path(path)
@@ -62,14 +68,15 @@ def write_new(path, content):
 @contextmanager
 def training_lock(run):
     """Jeden proces zapisujący wagi konkretnego eksperymentu."""
-    lock = run / '.training.lock'
+    legacy = run / '.training.lock'
+    if legacy.exists():
+        raise RuntimeError(f'{legacy}: sprawdź, czy wcześniejszy proces nadal trenuje.')
+    guard = FileLock(run / '.training.guard', timeout=0)
     try:
-        stream = lock.open('x', encoding='utf-8')
-    except FileExistsError as exc:
-        raise RuntimeError(f'{lock}: sprawdź, czy inny proces nadal trenuje.') from exc
+        guard.acquire()
+    except Timeout as exc:
+        raise RuntimeError(f'{run}: inny proces zapisuje ten trening.') from exc
     try:
-        with stream:
-            stream.write(str(os.getpid()))
         yield
     finally:
-        lock.unlink()
+        guard.release()

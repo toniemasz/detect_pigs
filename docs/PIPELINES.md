@@ -105,7 +105,7 @@ Szczegóły: [trening](TRAINING.md), [dane](DATA_MANAGEMENT.md), [architektura](
 W każdym notebooku ustawienia są na początku. `DEVICE` wybiera CPU, MPS albo
 CUDA, a `PREVIEW_COUNT` ogranicza liczbę przykładowych zdjęć (0 wyłącza podgląd).
 Każdy etap korzysta z zapisanych wejść, bez ponownego uruchamiania wcześniejszych.
-`SAVE_MODE` steruje zapisem wyników do rejestru eksperymentów. Robocze oznaczenia,
+`SAVE_MODE` steruje lokalnym zapisem wybranych wyników oceny i predykcji. Treningi raportują metryki do opcjonalnego projektu W&B. Robocze oznaczenia,
 eksporty danych i checkpointy są zapisywane niezależnie, aby umożliwić kontynuację.
 
 Oznaczanie kontaktu i jedzenia:

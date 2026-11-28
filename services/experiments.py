@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 import csv
 from datetime import datetime, timezone
-from fcntl import flock, LOCK_EX
+from filelock import FileLock
 import json
 from pathlib import Path
 import re
@@ -14,7 +14,7 @@ from uuid import uuid4
 import yaml
 
 from configs import settings
-from .io import atomic_write, digest
+from .io import digest, write_json
 
 
 def _root():
@@ -26,20 +26,19 @@ def _root():
 
 def experiment_index():
     path = _root() / 'index.json'
-    return json.loads(path.read_text()) if path.exists() else {}
+    return json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
 
 
 @contextmanager
 def _edit_index():
     root = _root()
     root.mkdir(parents=True, exist_ok=True)
-    with (root / '.lock').open('a') as stream:
-        flock(stream, LOCK_EX)
+    with FileLock(root / '.lock'):
         yield experiment_index()
 
 
 def _write_index(index):
-    atomic_write(_root() / 'index.json', json.dumps(index, ensure_ascii=False, indent=2) + '\n')
+    write_json(_root() / 'index.json', index)
 
 
 def _ask(question):
@@ -153,8 +152,7 @@ def save_experiment(stage, *, mode, name, keep, kind, notebook, note='', models=
                         git_commit=None if historical else commit, historical=historical, models=model_info or None, feeder_source=feeder_source,
                         data=data, parameters=parameters, metrics=metrics if 'metrics' in keep else None,
                         files=files, references=list(map(str, references)), note=note)
-            (result / 'experiment.json').write_text(json.dumps(card, ensure_ascii=False, indent=2,
-                                                               allow_nan=False) + '\n')
+            write_json(result / 'experiment.json', card)
             if previous:
                 shutil.copytree(old, package / 'previous')
             package.rename(revision)
@@ -199,13 +197,13 @@ def detection_data(run, part=None):
     path = folder / 'experiment.yaml'
     reference = {}
     if path.is_file():
-        snapshot = yaml.safe_load(path.read_text())
+        snapshot = yaml.safe_load(path.read_text(encoding='utf-8'))
         split = snapshot['recordings']
         reference = {key: snapshot[key] for key in ('dataset_name', 'dataset_version') if key in snapshot}
         signatures = snapshot.get('samples_sha256', {})
         task = snapshot.get('class_name', 'pig')
     elif (run / 'config.yaml').is_file():
-        split = yaml.safe_load((run / 'config.yaml').read_text())['split']
+        split = yaml.safe_load((run / 'config.yaml').read_text(encoding='utf-8'))['split']
         signatures = {}
         task = 'pig'
     else:
@@ -214,7 +212,7 @@ def detection_data(run, part=None):
     for key in split:
         listing = folder / f'{key}.txt'
         if listing.is_file():
-            counts[key] = len(listing.read_text().splitlines())
+            counts[key] = len(listing.read_text(encoding='utf-8').splitlines())
         else:
             counts[key] = len(list((folder / 'images' / key).glob('*.jpg')))
     return dict(**reference, task=task, split=split, recordings=recording_data(ident for ids in split.values() for ident in ids),
@@ -258,11 +256,11 @@ def save_training_card(run, *, mode, name, keep, notebook, note='', data=None, f
                 axis = epochs.plot(x='epoch', y=losses, xlabel='Epoka', ylabel='Strata')
                 axis.figure.savefig(stage / 'loss.png', bbox_inches='tight')
                 plt.close(axis.figure)
-        args = yaml.safe_load((run / 'args.yaml').read_text())
+        args = yaml.safe_load((run / 'args.yaml').read_text(encoding='utf-8'))
         models = sorted((run / 'weights').glob('*.pt'))
         source = run / 'model.yaml'
         if source.is_file():
-            args['initial_model'] = yaml.safe_load(source.read_text())
+            args['initial_model'] = yaml.safe_load(source.read_text(encoding='utf-8'))
         if data is None:
             data = detection_data(run, 'val')
         return save_experiment(stage, mode=mode, name=name, keep=keep, notebook=notebook,
@@ -276,7 +274,7 @@ def historical_results():
     """Odkrywanie tylko do odczytu, wyłącznie w znanych katalogach wyników."""
     root = settings.ROOT / 'results'
     patterns = {
-        'training': ['training/*/results.csv', 'feeder_detection/training/*/results.csv',
+        'training': ['learning_curves/*/*/run_*/results.csv', 'training/*/results.csv', 'feeder_detection/training/*/results.csv',
                      'eating_classification/training/*/*/results.csv'],
         'evaluation': ['training/*/*/metrics.yaml', 'training/*/*/metryki.csv', 'feeder_detection/training/*/*/metrics.yaml',
                        'pig_feeder_contact/evaluation/*/metrics.json', 'eating_classification/evaluation/*/validation.json'],
@@ -302,11 +300,11 @@ def import_historical(path, name, *, keep=('metrics',), note=''):
         models = sorted((path / 'weights').glob('*.pt'))
         metrics = {'last_epoch': last_metrics(path)}
         if (path / 'args.yaml').is_file():
-            parameters = yaml.safe_load((path / 'args.yaml').read_text())
+            parameters = yaml.safe_load((path / 'args.yaml').read_text(encoding='utf-8'))
         if (path / 'dataset').is_dir():
             data = detection_data(path, 'val')
     elif (path / 'metrics.yaml').is_file():
-        report = yaml.safe_load((path / 'metrics.yaml').read_text())
+        report = yaml.safe_load((path / 'metrics.yaml').read_text(encoding='utf-8'))
         metrics = report.get('metrics')
         checkpoint = report.get('checkpoint')
         if checkpoint:
@@ -315,19 +313,19 @@ def import_historical(path, name, *, keep=('metrics',), note=''):
         if part and (path.parent / 'dataset').is_dir():
             data = detection_data(path.parent, part[1])
     elif (path / 'metrics.json').is_file():
-        report = json.loads((path / 'metrics.json').read_text())
+        report = json.loads((path / 'metrics.json').read_text(encoding='utf-8'))
         metrics = report.get('metrics')
     elif (path / 'metryki.csv').is_file():
         with (path / 'metryki.csv').open(encoding='utf-8-sig', newline='') as stream:
             metrics = {row['Metryka']: float(row['Wynik']) for row in csv.DictReader(stream)}
     elif (path / 'test.json').is_file():
-        report = json.loads((path / 'test.json').read_text())
+        report = json.loads((path / 'test.json').read_text(encoding='utf-8'))
         metrics = {v: row['selected'] for v, row in report['variants'].items()}
     if (path / 'summary.json').is_file():
-        summary = json.loads((path / 'summary.json').read_text())
+        summary = json.loads((path / 'summary.json').read_text(encoding='utf-8'))
         original_date = summary.get('started_at')
     if (path / 'parameters.json').is_file():
-        parameters = json.loads((path / 'parameters.json').read_text())
+        parameters = json.loads((path / 'parameters.json').read_text(encoding='utf-8'))
         feeder_source = parameters.get('feeder_source', 'model') if kind == 'contact' else None
         models = [parameters.get(k) for k in ('pig_model', 'feeder_model')]
     with TemporaryDirectory() as tmp:
@@ -346,7 +344,7 @@ def comparison(names):
     rows = {}
     keys = []
     for name in names:
-        card = json.loads((experiment_path(name) / 'experiment.json').read_text())
+        card = json.loads((experiment_path(name) / 'experiment.json').read_text(encoding='utf-8'))
         data = card['data'] or {}
         if card['type'] in ('training', 'evaluation') or data.get('dataset_sha256'):
             signature = data.get('dataset_sha256')
@@ -375,8 +373,8 @@ def dataset_experiments(dataset_name, dataset_version=None):
     rows = []
     for name, item in experiment_index().items():
         for revision in item['versions']:
-            folder = experiment_path(name, revision['version'])
-            card = json.loads((folder / 'experiment.json').read_text())
+            folder = _version_path(item, revision['version'])
+            card = json.loads((folder / 'experiment.json').read_text(encoding='utf-8'))
             data = card.get('data') or {}
             if data.get('dataset_name') != dataset_name:
                 continue
@@ -388,4 +386,20 @@ def dataset_experiments(dataset_name, dataset_version=None):
                          'Model': ', '.join(Path(m['path']).parent.parent.name for m in card.get('models') or []),
                          'Wynik': str(folder), **{k: v for k, v in (card.get('metrics') or {}).items()
                                                 if isinstance(v, (int, float))}})
+    for folder, kind in historical_results().items():
+        if kind != 'training' or not (folder / 'model.yaml').is_file():
+            continue
+        model = yaml.safe_load((folder / 'model.yaml').read_text(encoding='utf-8'))
+        data = model.get('data') or {}
+        if data.get('dataset_name') != dataset_name or dataset_version not in (None, data.get('dataset_version')):
+            continue
+        outcome_path = folder / 'outcome.json'
+        outcome = json.loads(outcome_path.read_text(encoding='utf-8')) if outcome_path.exists() else {}
+        scores = outcome.get('best/val', {})
+        labels = {'metrics/precision(B)': 'Precision', 'metrics/recall(B)': 'Recall',
+                  'metrics/mAP50(B)': 'mAP50', 'metrics/mAP50-95(B)': 'mAP50–95'}
+        rows.append({'Eksperyment': folder.name, 'Wersja zbioru': data['dataset_version'],
+                     'Typ': model['task'], 'Część': 'val', 'Data': model['started_at'],
+                     'Model': model['model'], 'Wynik': str(folder), 'Status': outcome.get('status'),
+                     **{labels.get(k, k): v for k, v in scores.items()}})
     return rows
