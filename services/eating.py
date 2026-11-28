@@ -107,28 +107,89 @@ def read_frame(case):
     return frame
 
 
-def crops(frame, pig, feeder):
-    """A: sama świnia. B: lokalny fragment przypisanego paśnika i obrys celu."""
+def crops(frame, pig, feeder, *, margins=None,
+          include_feeder=False, mark_target=False):
+
     height, width = frame.shape[:2]
+
     def bounds(box):
         x, y, r, b = rectangle(box)
         x, y = max(0, math.floor(x)), max(0, math.floor(y))
         r, b = min(width, math.ceil(r)), min(height, math.ceil(b))
+
         if x >= r or y >= b:
-            raise ValueError('Ramka leży poza obrazem.')
+            raise ValueError("Ramka leży poza obrazem.")
+
         return x, y, r, b
 
     x, y, r, b = bounds(pig)
     fx, fy, fr, fb = bounds(feeder)
-    dx, dy = max(1, round((r-x)*.3)), max(1, round((b-y)*.3))
+
+    if margins is not None:
+
+        def make_crop(box):
+            left, top, right, bottom = bounds(box)
+            image = frame[top:bottom, left:right].copy()
+
+            if mark_target:
+                cv2.rectangle(
+                    image,
+                    (x-left, y-top),
+                    (r-left-1, b-top-1),
+                    (0, 215, 255),
+                    2
+                )
+
+            return image
+
+        views = {}
+
+        for margin in margins:
+            dx = (r - x) * margin
+            dy = (b - y) * margin
+
+            name = "pig_only" if margin == 0 else f"margin_{margin}"
+
+            views[name] = make_crop([
+                x - dx,
+                y - dy,
+                r + dx,
+                b + dy
+            ])
+
+        if include_feeder:
+            views["full_feeder"] = make_crop([
+                min(x, fx),
+                min(y, fy),
+                max(r, fr),
+                max(b, fb)
+            ])
+
+        return views
+
+    dx = max(1, round((r-x)*.3))
+    dy = max(1, round((b-y)*.3))
     margin = max(2, round(min(r-x, b-y)*.05))
+
     left = max(0, max(x-dx, min(x, fx)) - margin)
     top = max(0, max(y-dy, min(y, fy)) - margin)
     right = min(width, min(r+dx, max(r, fr)) + margin)
     bottom = min(height, min(b+dy, max(b, fb)) + margin)
+
     context = frame[top:bottom, left:right].copy()
-    cv2.rectangle(context, (x-left, y-top), (r-left-1, b-top-1), (0, 215, 255), 2)
-    return {'pig_only': frame[y:b, x:r], 'pig_feeder': context}
+
+    cv2.rectangle(
+        context,
+        (x-left, y-top),
+        (r-left-1, b-top-1),
+        (0, 215, 255),
+        2
+    )
+
+    return {
+        "pig_only": frame[y:b, x:r],
+        "pig_feeder": context
+    }
 
 
 def classifier_image(crop, size):
