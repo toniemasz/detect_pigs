@@ -215,7 +215,11 @@ def detection_data(run, part=None):
             counts[key] = len(listing.read_text(encoding='utf-8').splitlines())
         else:
             counts[key] = len(list((folder / 'images' / key).glob('*.jpg')))
-    return dict(**reference, task=task, split=split, recordings=recording_data(ident for ids in split.values() for ident in ids),
+    metadata = snapshot.get('recording_metadata', {}) if path.is_file() else {}
+    ids = [ident for group in split.values() for ident in group]
+    recordings = ({i: {'pen': metadata[i].get('pen')} for i in ids}
+                  if all(i in metadata for i in ids) else recording_data(ids))
+    return dict(**reference, task=task, split=split, recordings=recordings,
                 counts=counts, evaluated_split=part,
                 dataset_sha256=signatures.get(part) if part else signatures or None)
 
@@ -274,7 +278,10 @@ def historical_results():
     """Odkrywanie tylko do odczytu, wyłącznie w znanych katalogach wyników."""
     root = settings.ROOT / 'results'
     patterns = {
-        'training': ['learning_curves/*/*/run_*/results.csv', 'training/*/results.csv', 'feeder_detection/training/*/results.csv',
+        'training': ['runs/*/*/results.csv', 'eating_classification/epoch_experiments/*/results.csv',
+                     'eating_classification/*_comparison/*/*/results.csv',
+                     'eating_classification/sequence_comparison/*/resnet18/*/*/results.csv',
+                     'eating_classification/learning_curves/*/*/results.csv', 'learning_curves/*/*/run_*/results.csv', 'training/*/results.csv', 'feeder_detection/training/*/results.csv',
                      'eating_classification/training/*/*/results.csv'],
         'evaluation': ['training/*/*/metrics.yaml', 'training/*/*/metryki.csv', 'feeder_detection/training/*/*/metrics.yaml',
                        'pig_feeder_contact/evaluation/*/metrics.json', 'eating_classification/evaluation/*/validation.json'],
@@ -403,3 +410,36 @@ def dataset_experiments(dataset_name, dataset_version=None):
                      'Model': model['model'], 'Wynik': str(folder), 'Status': outcome.get('status'),
                      **{labels.get(k, k): v for k, v in scores.items()}})
     return rows
+
+
+def run_path(group, name, source, parameters, identity):
+    """Czytelny adres wariantu, stabilny przy ponownym otwarciu notebooka."""
+    import hashlib
+
+    for segment in (group, name):
+        if not re.fullmatch(r'[\w.-]+', segment) or segment in ('.', '..'):
+            raise ValueError(f'Nieprawidłowa nazwa wariantu: {segment}')
+    source_path = Path(source)
+    source_name = source_path.relative_to(settings.ROOT).as_posix() if source_path.is_relative_to(settings.ROOT) else str(source)
+    explicit_weights = source_path.is_absolute() or source_path.parent != Path('.')
+    config = dict(source=source_name, parameters={k: v for k, v in parameters.items() if k != 'device'},
+                  data=identity, weights=digest(source_path) if explicit_weights and source_path.is_file() else None)
+    key = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:20]
+    run = settings.ROOT / 'results/runs' / group / f'{name}-{key}'
+    if not explicit_weights and source_path.is_file() and (run / 'model.yaml').exists():
+        original = yaml.safe_load((run / 'model.yaml').read_text(encoding='utf-8'))
+        if original.get('source_sha256') and digest(source_path) != original['source_sha256']:
+            raise ValueError('Plik startowy zmienił się. Podaj pełną ścieżkę, aby utworzyć nowy wariant.')
+    return run
+
+
+def compare_evaluations(paths):
+    """Czytaj samodzielne oceny także z historycznych katalogów treningów."""
+    import warnings
+
+    reports = {str(path): json.loads(Path(path).read_text(encoding='utf-8')) for path in paths}
+    protocols = {(r['name'], r.get('dataset_sha256'), json.dumps(r.get('parameters'), sort_keys=True))
+                 for r in reports.values()}
+    if len(protocols) > 1 or any(not r.get('dataset_sha256') or 'parameters' not in r for r in reports.values()):
+        warnings.warn('Różne zbiory, podziały, parametry predykcji lub niepełne pochodzenie ocen.')
+    return {path: r['metrics'] for path, r in reports.items()}

@@ -11,7 +11,7 @@ import warnings
 import yaml
 
 from configs import settings
-from .io import write_json
+from .io import digest, write_json, write_new
 
 PROJECT = 'detect_pigs'
 
@@ -55,7 +55,8 @@ def _run_config(folder):
     info = yaml.safe_load(path.read_text(encoding='utf-8')) if path.is_file() else {}
     if 'run_id' in info:
         return {k: v for k, v in info.items() if k != 'lineage'}
-    task = 'eating' if folder.name in ('pig_only', 'pig_feeder') else 'feeder' if 'feeder_detection/' in relative else 'pig'
+    task = ('eating' if relative.startswith('eating_classification/') else 'feeder' if relative.startswith('feeder_detection/')
+            else 'pig' if relative.startswith(('training/', 'learning_curves/')) else 'unknown')
     data = detection_data(folder) if (folder / 'dataset/experiment.yaml').exists() else {}
     if task == 'eating' and (folder.parent / 'experiment.json').exists():
         parent = json.loads((folder.parent / 'experiment.json').read_text(encoding='utf-8'))
@@ -96,6 +97,13 @@ def _summary(folder):
 def tracking(folder, model=None, *, required=False):
     """Otwórz jeden run. Import historyczny i trening korzystają z tego samego czytnika CSV."""
     folder = Path(folder).resolve()
+    try:
+        from dotenv import load_dotenv
+    except ModuleNotFoundError as exc:
+        if exc.name != 'dotenv':
+            raise
+    else:
+        load_dotenv(settings.ROOT / '.env', override=False)
     entity, key = os.getenv('WANDB_ENTITY'), os.getenv('WANDB_API_KEY')
     online = os.getenv('WANDB_MODE', 'online') == 'online'
     if not (online and entity and key):
@@ -110,8 +118,8 @@ def tracking(folder, model=None, *, required=False):
             import wandb
             config = _run_config(folder)
             _private_project(entity, key)
-            active = wandb.init(project=PROJECT, entity=entity, group=config['task'], job_type=config.get('job_type', 'training'),
-                                name=folder.relative_to(settings.ROOT / 'results').as_posix(),
+            active = wandb.init(project=PROJECT, entity=entity, group=config.get('group', config['task']), job_type=config.get('job_type', 'training'),
+                                name=config.get('name') or folder.relative_to(settings.ROOT / 'results').as_posix(), tags=[config['task']],
                                 id=config['run_id'], resume='allow', mode='online', reinit='create_new', config=config,
                                 dir=stack.enter_context(TemporaryDirectory()), save_code=False,
                                 settings=wandb.Settings(init_timeout=15, disable_git=True, console='off',
@@ -124,6 +132,8 @@ def tracking(folder, model=None, *, required=False):
             yield
             return
 
+        if not config.get('historical'):
+            write_json(folder / '.wandb.json', dict(status='connected', url=str(active.url)))
         rows = None
         history = folder / 'results.csv'
         def publish(_trainer=None):
@@ -175,18 +185,29 @@ def tracking(folder, model=None, *, required=False):
                     active.summary.update(summary)
                 finally:
                     active.finish(exit_code=1 if failed or summary.get('status') in ('failed', 'interrupted') else 0)
+                if not config.get('historical'):
+                    write_json(folder / '.wandb.json', dict(status='pending' if deferred else 'synced', url=str(active.url)))
             except Exception as exc:
                 if required and not failed:
                     raise
                 warnings.warn(f'W&B: dokończ synchronizację z plików treningu ({type(exc).__name__}).')
 
 
-def record_evaluation(folder, dataset_name, version, part, metrics, signature):
+def record_evaluation(folder, dataset_name, version, part, metrics, signature, *, checkpoint=None, parameters=None):
     folder = Path(folder)
     name = f'{dataset_name}/v{version}/{part}'
-    identity = dict(name=name, dataset_sha256=signature, checkpoint='best.pt')
-    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    write_json(folder / 'evaluations' / f'{key}.json', dict(identity, metrics=metrics))
+    checkpoint = Path(checkpoint or folder / 'weights/best.pt')
+    identity = dict(name=name, dataset_sha256=signature, checkpoint=checkpoint.name,
+                    checkpoint_sha256=digest(checkpoint), parameters=parameters or {})
+    aliases = {'Precision': 'precision', 'Recall': 'recall', 'mAP50–95': 'mAP50-95',
+               'metrics/precision(B)': 'precision', 'metrics/recall(B)': 'recall',
+               'metrics/mAP50(B)': 'mAP50', 'metrics/mAP50-95(B)': 'mAP50-95'}
+    metrics = {aliases.get(k, k): v for k, v in metrics.items()}
+    payload = json.dumps(dict(identity, metrics=metrics), sort_keys=True, allow_nan=False).encode()
+    key = hashlib.sha256(payload).hexdigest()
+    evaluations = folder / 'evaluations'
+    evaluations.mkdir(exist_ok=True)
+    write_new(evaluations / f'{key}.json', payload)
     with tracking(folder):
         pass
 

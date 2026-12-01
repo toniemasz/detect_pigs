@@ -69,8 +69,7 @@ def is_result(value):
     path = PurePosixPath(value)
     if set(path.parts[:-1]) & {'cache', '.cache', 'images', 'labels', 'previous', 'wandb', 'datasets', 'crops'}:
         return False
-    if any(parent in {'pig_only', 'pig_feeder'} and child in {'train', 'val', 'test'}
-           for parent, child in zip(path.parts, path.parts[1:])) and path.name not in {'metrics.yaml', 'metrics.json'}:
+    if set(path.parts[:-2]) & {'train', 'val', 'test'} and path.name not in {'metrics.yaml', 'metrics.json'}:
         return False
     if any(part.startswith('.') or part.lower() in {'secrets', 'credentials', 'tokens', 'backups'} for part in path.parts):
         return False
@@ -206,12 +205,64 @@ def data_status(data_root=None, *, output=None, revision=BRANCH):
     return report
 
 
+def frozen_manifest_path(value):
+    path = relative_path(value)
+    if not re.fullmatch(r'frozen/eating/[\w.-]+/v[1-9][0-9]*\.json', path):
+        raise ValueError(f'Nieprawidłowa ścieżka wersji przypadków: {value}')
+    return path
+
+
+def sequence_manifest_path(identity):
+    path = relative_path(identity['sequence_manifest'])
+    if not re.fullmatch(r'eating_classification/sequence_comparison/[0-9a-f]{16}/sequences\.csv', path):
+        raise ValueError('Nieprawidłowa ścieżka manifestu sekwencji.')
+    return path
+
+
+def download_missing_data(root, names, revision):
+    missing = {relative_path(name) for name in names if not (root / name).is_file()}
+    if not missing:
+        return
+    sha, files = remote_files(revision)
+    unavailable = [name for name in missing if not is_data(name) or name not in files]
+    if unavailable:
+        raise FileNotFoundError(f'Brak źródła dla checkpointu: {sorted(unavailable)[0]}')
+    _download({name: files[name] for name in missing}, sha, root)
+
+
+def restore_case_manifest(root, identity, revision):
+    path = frozen_manifest_path(identity['manifest'])
+    sha, files = remote_files(revision)
+    name = 'results/' + path
+    _download({name: files[name]}, sha, root / 'results', prefix='results/')
+    manifest = root / name
+    if digest(manifest) != identity['dataset_sha256']:
+        raise ValueError('Zmieniony manifest klasyfikacji.')
+    missing = {}
+    for case in json.loads(manifest.read_text(encoding='utf-8'))['cases']:
+        source = relative_path(case['source'])
+        if (root / source).is_file():
+            continue
+        key = source.removeprefix('data/')
+        if not source.startswith('data/') or not is_data(key) or key not in files:
+            raise FileNotFoundError(f'{source}: potrzebne źródło jest niedostępne.')
+        missing[key] = files[key]
+    if missing:
+        _download(missing, sha, root / 'data')
+    if identity.get('sequence_manifest'):
+        sequence = 'results/' + sequence_manifest_path(identity)
+        _download({sequence: files[sequence]}, sha, root)
+        if digest(root / sequence) != identity['sequence_sha256']:
+            raise ValueError('Niezgodna lista sekwencji.')
+    return manifest
+
+
 def download_classifier_info(experiment, destination, revision):
     parent = PurePosixPath(_result_prefix(experiment)).parent
     name = (parent / 'experiment.json').as_posix()
     sha, files = remote_files(revision)
     if name not in files:
-        raise FileNotFoundError(f'Brak wspólnych metadanych wariantów: {name}')
+        return
     _download({name: files[name]}, sha, destination, prefix='results/')
 
 
@@ -385,6 +436,23 @@ def _local_results(run, prefix):
         if path.is_file() and not path.is_symlink() and path.resolve() == path and is_result(rel):
             if path.name != 'completed.txt':
                 files[prefix + rel] = path
+    info = root / 'model.yaml'
+    if info.is_file():
+        import yaml
+        identity = (yaml.safe_load(info.read_text(encoding='utf-8')) or {}).get('data') or {}
+        reference = identity.get('frozen') or identity.get('manifest')
+        if reference:
+            relative = frozen_manifest_path(reference)
+            manifest = _destination(ROOT / 'results', relative)
+            if digest(manifest) != (identity.get('frozen_sha256') or identity['dataset_sha256']):
+                raise ValueError(f'{manifest}: niezgodna wersja przypadków.')
+            files['results/' + relative] = manifest
+        if identity.get('sequence_manifest'):
+            relative = sequence_manifest_path(identity)
+            path = _destination(ROOT / 'results', relative)
+            if digest(path) != identity['sequence_sha256']:
+                raise ValueError('Niezgodna lista sekwencji.')
+            files['results/' + relative] = path
     return files
 
 
@@ -409,7 +477,8 @@ def training_status(experiment, *, revision=BRANCH):
     sha, remote = remote_files(revision)
     complete = prefix + 'completed.txt' in remote
     last = prefix + 'weights/last.pt' in remote
-    required = ('weights/best.pt', 'weights/last.pt', 'results.csv', 'args.yaml')
+    config = 'model.yaml' if prefix + 'model.yaml' in remote else 'args.yaml'
+    required = ('weights/best.pt', 'weights/last.pt', 'results.csv', config)
     if complete and any(prefix + name not in remote for name in required):
         status = 'incomplete'
     else:
@@ -423,7 +492,8 @@ def upload_checkpoint(run, experiment, *, completed=False, dry_run=True, expecte
     prefix = _result_prefix(experiment)
     root = Path(run).resolve(strict=True)
     local = _local_results(root, prefix)
-    required = ('weights/best.pt', 'weights/last.pt', 'results.csv', 'args.yaml')
+    config = 'args.yaml' if (root / 'args.yaml').exists() else 'model.yaml'
+    required = ('weights/best.pt', 'weights/last.pt', 'results.csv', config)
     if any(prefix + name not in local for name in required):
         raise FileNotFoundError('Brak best.pt, last.pt, results.csv lub args.yaml.')
     if any(local[prefix + name].stat().st_size == 0 for name in required):
@@ -438,34 +508,36 @@ def upload_checkpoint(run, experiment, *, completed=False, dry_run=True, expecte
         for name in set(remote) | set(previous):
             if name.startswith(prefix) and getattr(remote.get(name), 'blob_id', None) != getattr(previous.get(name), 'blob_id', None):
                 raise RuntimeError(f'Inny proces zmienił wyniki {experiment}.')
-    if str(experiment).removeprefix('results/').startswith('eating_classification/training/') and root.name in {'pig_only', 'pig_feeder'}:
+    if str(experiment).removeprefix('results/').startswith('eating_classification/training/'):
         parent = _destination(root.parent, 'experiment.json')
         if parent.is_file():
             local[str(PurePosixPath(prefix).parent / 'experiment.json')] = parent
     if (root / '.restored.json').exists() and prefix + 'dataset/dataset.yaml' in remote:
         local.pop(prefix + 'dataset/dataset.yaml', None)
-    allowed = {prefix + name for name in (*required, 'outcome.json')}
+    allowed = {prefix + name for name in ('weights/best.pt', 'weights/last.pt', 'results.csv', 'args.yaml', 'outcome.json')}
     replace = allowed & local.keys() & remote.keys()
     extra = {prefix + 'completed.txt': b'OK\n'} if completed else None
-    return _publish(local, remote, sha, dry_run=dry_run, replace=replace,
-                    expected_revision=expected_revision, extra=extra,
-                    message=f'Checkpoint: {experiment}')
+    report = _publish(local, remote, sha, dry_run=dry_run, replace=replace,
+                      expected_revision=expected_revision, extra=extra, message=f'Checkpoint: {experiment}')
+    if not dry_run:
+        write_json(root / '.hf_checkpoint.json', dict(revision=report['revision'], status='completed' if completed else 'checkpoint',
+                                                     url=result_url(experiment, report['revision'])))
+    return report
 
 
-def checkpoint_callback(experiment, *, every=5, previous_revision=None):
+def checkpoint_writer(experiment, *, every=5, previous_revision=None):
     if type(every) is not int or every < 1:
         raise ValueError('every musi być dodatnią liczbą całkowitą.')
 
-    def publish(trainer, completed=False):
+    def publish(run, epoch, completed=False):
         nonlocal previous_revision
-        epoch = trainer.epoch + 1
         if not completed and epoch != 1 and epoch % every:
             return
         from httpx import TransportError
         try:
             if previous_revision is None:
                 previous_revision = training_status(experiment)['revision']
-            report = upload_checkpoint(trainer.save_dir, experiment, completed=completed, dry_run=False,
+            report = upload_checkpoint(run, experiment, completed=completed, dry_run=False,
                                        previous_revision=previous_revision)
         except HfHubHTTPError as exc:
             if getattr(exc.response, 'status_code', None) not in {408, 429, 500, 502, 503, 504}:
@@ -476,13 +548,11 @@ def checkpoint_callback(experiment, *, every=5, previous_revision=None):
             warnings.warn(f'Checkpoint pozostał lokalnie: {type(exc).__name__}')
             return
         previous_revision = report['revision']
-        write_json(Path(trainer.save_dir) / '.hf_checkpoint.json',
-                   dict(revision=previous_revision, url=result_url(experiment, previous_revision)))
 
     return publish
 
 
-def attach_checkpoints(model, run, experiment, mode, every):
+def training_writer(run, experiment, mode, every):
     if type(every) is not int or every < 1:
         raise ValueError('checkpoint_every musi być dodatnią liczbą całkowitą lub 0.')
     prefix = _result_prefix(experiment)
@@ -497,9 +567,18 @@ def attach_checkpoints(model, run, experiment, mode, every):
             raise RuntimeError('Lokalny i zdalny checkpoint różnią się.')
         revision = saved['revision']
 
-    publish = checkpoint_callback(experiment, every=every, previous_revision=revision)
-    model.add_callback('on_model_save', publish)
-    model.add_callback('on_train_end', lambda trainer: publish(trainer, completed=True))
+    return checkpoint_writer(experiment, every=every, previous_revision=revision)
+
+
+def checkpoint_callback(experiment, *, every=5, previous_revision=None):
+    publish = checkpoint_writer(experiment, every=every, previous_revision=previous_revision)
+    return lambda trainer, completed=False: publish(trainer.save_dir, trainer.epoch + 1, completed)
+
+
+def attach_checkpoints(model, run, experiment, mode, every):
+    publish = training_writer(run, experiment, mode, every)
+    model.add_callback('on_model_save', lambda trainer: publish(run, trainer.epoch + 1))
+    model.add_callback('on_train_end', lambda trainer: publish(run, trainer.epoch + 1, completed=True))
 
 
 def result_url(experiment, revision):
@@ -679,3 +758,17 @@ def download_snapshot(scope='data', *, experiment=None, revision=BRANCH, destina
         raise ValueError('Wybierz data lub results.')
     base = Path(destination) if destination else ROOT / 'data/.hf_snapshot'
     return _download(selected, sha, base / sha / scope)
+
+
+def verify_remote_sources(paths, data_root, revision=BRANCH):
+    """Porównaj wskazane źródła z jedną rewizją bez modyfikowania repozytorium."""
+    api = HfApi()
+    sha = api.repo_info(REPO_ID, repo_type='dataset', revision=revision).sha
+    local = {Path(p).relative_to(data_root).as_posix(): Path(p) for p in paths}
+    names = sorted(local)
+    remote = {}
+    for start in range(0, len(names), 100):
+        entries = api.get_paths_info(REPO_ID, names[start:start+100], repo_type='dataset', revision=sha)
+        remote.update({entry.path: entry for entry in entries})
+    return dict(revision=sha, checked=len(local), missing=sorted(local.keys() - remote.keys()),
+                different=[n for n in names if n in remote and not same_file(local[n], remote[n])])

@@ -267,6 +267,7 @@ def test_evaluation_uses_requested_split_and_saves_metrics(source, monkeypatch):
     import sys
     from unittest.mock import MagicMock
 
+    datasets.save_dataset('jasne_v1', SPLIT, {'train': 40, 'val': 30, 'test': 30})
     run = prepare(source)
     (run / 'weights').mkdir()
     best = run / 'weights/best.pt'
@@ -277,7 +278,8 @@ def test_evaluation_uses_requested_split_and_saves_metrics(source, monkeypatch):
     assert training.evaluate(run, 'test') == {'mAP': .5}
     api.YOLO.assert_called_once_with(str(best))
     call = api.YOLO.return_value.val.call_args.kwargs
-    assert call['split'] == 'test' and call['data'] == str(run / 'dataset/dataset.yaml')
+    assert call['split'] == 'test' and call['data'] != str(run / 'dataset/dataset.yaml')
+    assert not Path(call['data']).exists()
     saved = yaml.safe_load((run / call['name'] / 'metrics.yaml').read_text())
     assert saved == {'checkpoint': 'best.pt', 'metrics': {'mAP': .5}}
 
@@ -325,3 +327,29 @@ def test_evaluation_cache_and_image_repair_are_temporary(source):
     assert not temporary.parent.exists()
     assert digest(original) == before
     assert not (run / 'dataset/labels/val.cache').exists()
+
+
+def test_run_identity_and_completed_guard(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, 'ROOT', tmp_path)
+    monkeypatch.setenv('WANDB_MODE', 'disabled')
+    run = tmp_path / 'results/runs/eating_sequence/example'
+    identity = dict(task='eating', dataset_sha256='fixture')
+    args = (run, 'resnet18')
+    with pytest.raises(KeyboardInterrupt):
+        with training.run_session(*args, 'new', {'epochs': 2}, identity, 'eating_sequence'):
+            raise KeyboardInterrupt
+    (run / 'weights').mkdir()
+    (run / 'weights/last.pt').write_bytes(b'fixture')
+    (run / 'weights/best.pt').write_bytes(b'fixture')
+    before = (run / 'model.yaml').read_bytes()
+    assert json.loads((run / 'outcome.json').read_text())['status'] == 'interrupted'
+    with pytest.raises(ValueError, match='parametrów'):
+        with training.run_session(*args, 'resume', {'epochs': 3}, identity, 'eating_sequence'):
+            pytest.fail('Zmieniona konfiguracja')
+    with training.run_session(*args, 'resume', {'epochs': 2}, identity, 'eating_sequence') as (_, finish):
+        finish('completed')
+    assert training.next_mode(run) is None
+    with pytest.raises(FileExistsError):
+        with training.run_session(*args, 'new', {'epochs': 2}, identity, 'eating_sequence'):
+            pytest.fail('Nadpisany run')
+    assert (run / 'model.yaml').read_bytes() == before

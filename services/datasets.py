@@ -70,7 +70,7 @@ def capture_samples(ids):
         with TemporaryDirectory() as tmp:
             feeder_samples = export_feeder_labels(samples, folder, Path(tmp))
             feeders = {image.name: label.read_bytes().decode('utf-8') for image, label, _, _ in feeder_samples}
-        captured[ident] = [dict(image=str(image.relative_to(settings.ROOT)), image_sha256=image_hash,
+        captured[ident] = [dict(image=image.relative_to(settings.ROOT).as_posix(), image_sha256=image_hash,
                                 pig_label=label.read_bytes().decode('utf-8'), feeder_label=feeders.get(image.name))
                            for image, label, image_hash, _ in samples]
     return captured
@@ -124,7 +124,7 @@ def save_dataset(name, split, targets, *, lighting='all', purpose='training', ex
                 if {pen_key(i, records) for i in held} & {pen_key(i, records) for i in used}:
                     raise ValueError(f'Test koliduje z treningiem lub walidacją zbioru {other["name"]}, '
                                      f'wersja {other["version"]}. Wybierz niezależne kojce.')
-        item = dict(name=name, version=len(versions) + 1, created_at=datetime.now(timezone.utc).isoformat(),
+        item = dict(schema_version=1, name=name, version=len(versions) + 1, created_at=datetime.now(timezone.utc).isoformat(),
                     purpose=purpose, lighting=lighting, targets=targets, recordings=split, samples=samples,
                     recording_metadata={i: records[i] for i in ids})
         if path.exists():
@@ -173,7 +173,7 @@ def saved_split(recording_ids=None, *, dataset_name='jasne_v1', dataset_version=
         if ids - selected:
             raise ValueError(f'Nagrania spoza wybranego zbioru: {sorted(ids - selected)}')
         split = {part: [i for i in group if i in ids] for part, group in split.items()}
-    return validate_split(split, read_registry(), purpose=dataset['purpose'])
+    return validate_split(split, dataset['recording_metadata'], purpose=dataset['purpose'])
 
 
 def print_split(split, counts=None):
@@ -193,7 +193,7 @@ def training_split(dataset_name='jasne_v1', dataset_version=None, *, feeder=Fals
     dataset = load_dataset(dataset_name, dataset_version)
     if dataset['purpose'] != 'training':
         raise ValueError('Zbiór służy wyłącznie do oceny; wybierz zbiór treningowy.')
-    return validate_split(dataset['recordings'], read_registry())
+    return validate_split(dataset['recordings'], dataset['recording_metadata'])
 
 
 def cross_validation_splits(dataset_name='jasne_v1', dataset_version=None):
@@ -219,6 +219,30 @@ def cross_validation_splits(dataset_name='jasne_v1', dataset_version=None):
     return {index + 1: {'train': sorted(ident for group in pool if group is not ids for ident in group),
                         'val': sorted(ids), 'test': split['test']}
             for index, ids in enumerate(pool)}
+
+
+def classification_split(dataset, validation_recording=None):
+    """Opcjonalny fold pozostawia cały wskazany kojec z puli train na walidację."""
+    records = dataset['recording_metadata']
+    split = dataset['recordings']
+    if validation_recording is not None:
+        conflicts = leakage_warnings(split, records)
+        if conflicts:
+            raise ValueError(conflicts[0])
+        pool = split['train']
+        if validation_recording not in pool:
+            raise ValueError('Nagranie walidacyjne musi należeć do puli treningowej.')
+        val_pen = pen_key(validation_recording, records)
+        split = {'train': [i for i in pool if pen_key(i, records) != val_pen],
+                 'val': [i for i in pool if pen_key(i, records) == val_pen], 'test': []}
+    validate_split(split, records, purpose=dataset['purpose'])
+    parts = {i: part for part, ids in split.items() for i in ids}
+    pens = {}
+    for ident, part in parts.items():
+        pen = pen_key(ident, records)
+        if len(pen) != 3 or pens.setdefault(pen, part) != part:
+            raise ValueError(f'{ident}: brak danych kojca lub kojec w wielu częściach.')
+    return split, parts, pens
 
 
 def validate_split(split, records, *, purpose='training'):
@@ -498,7 +522,8 @@ def verify_dataset(run):
         return verify_legacy_dataset(run)
     folder = run / 'dataset'
     snapshot = yaml.safe_load((folder / 'experiment.yaml').read_text(encoding='utf-8'))
-    split = validate_split(snapshot['recordings'], read_registry(), purpose=snapshot.get('purpose', 'training'))
+    split = validate_split(snapshot['recordings'], snapshot.get('recording_metadata') or read_registry(),
+                           purpose=snapshot.get('purpose', 'training'))
     path = folder / 'dataset.yaml'
     config = yaml.safe_load(path.read_text(encoding='utf-8'))
     if isinstance(config, dict) and isinstance(config.get('path'), str):
@@ -541,3 +566,22 @@ def verify_legacy_dataset(run):
                 if any(digest(path) != row[kind + '_sha256'] for path in (local, row[kind])):
                     raise ValueError(f'Zmieniono dane eksperymentu: {local}')
     return run / 'dataset.yaml'
+
+
+def detection_subset(run, dataset, split, images, *, feeder=False):
+    """Odtwórz zamrożony podzbiór klatek treningowych w zwykłym formacie detekcji."""
+    keep = set(images)
+    label = 'feeder_label' if feeder else 'pig_label'
+    samples = dict(dataset['samples'])
+    for ident in split['train']:
+        samples[ident] = [s for s in samples[ident] if Path(s['image'].replace('\\', '/')).name in keep
+                          and s.get(label) is not None]
+    names = [Path(s['image'].replace('\\', '/')).name for i in split['train'] for s in samples[i]]
+    if len(images) != len(keep) or set(names) != keep or not names:
+        raise ValueError('Lista podzbioru zawiera nieznane lub powtórzone klatki.')
+    split = dict(split, train=[i for i in split['train'] if samples[i]])
+    write_detection_dataset(run, dict(dataset, samples=samples), split, feeder=feeder)
+    path = run / 'dataset/experiment.yaml'
+    snapshot = yaml.safe_load(path.read_text(encoding='utf-8'))
+    snapshot['subset'] = True
+    atomic_write(path, yaml.safe_dump(snapshot, sort_keys=False))

@@ -51,7 +51,7 @@ Tracking i XAI są osobnymi odgałęzieniami; nie są wymagane do treningu.
 Podział ustawia strona `pipelines/dane/podzial_danych_treningowych.py`.
 `data/metadata/datasets.json` przechowuje nazwy, wersje, nagrania i zamrożone etykiety.
 `configs/split.yaml` jest historyczny i nie steruje nowymi treningami.
-Każdy trening zachowuje własny `dataset/experiment.yaml` i sumy danych.
+Każdy trening detekcji zachowuje własny `dataset/experiment.yaml` i sumy danych.
 CV rotuje kojce z train + val, pozostawiając test poza rotacją.
 
 Organizacja katalogów kodu nie zmienia klatek, wag, podziałów ani zapisanych wyników.
@@ -60,3 +60,11 @@ Pochodzenie nowego treningu jest w `model.yaml`, historia epok w `results.csv`, 
 
 Instrukcje uruchamiania: [README](README.md), [pipeline’y](docs/PIPELINES.md),
 [trening](docs/TRAINING.md), [dane](docs/DATA_MANAGEMENT.md).
+
+## Cykl życia runu
+
+`services.training.run_session` prowadzi zapis konfiguracji, stanu, czasu i metryk sesji YOLO i treningów sekwencyjnych PyTorch. Adapter `training_session` przygotowuje argumenty natywnego `model.train()`. Run ma UUID oraz grupę badawczą. W&B używa tego samego UUID także przy ponownej synchronizacji.
+
+`services.eating.freeze_cases` wiąże zatwierdzone decyzje ze źródłową wersją detekcji. Jeden manifest `results/frozen/eating/<protokół>/vN.json` służy wielu reprezentacjom. Wersję wejścia określają również parametry obróbki oraz ewentualna lista treningowych ID. Badania sekwencyjne zapisują indeksy klatek, FPS, ramki i ID trackera w plikach NPZ. Etykieta dotyczy klatki centralnej.
+
+`results/runs/<grupa>/<wariant>/` zawiera porównawcze treningi binarne. Dotychczasowe ścieżki detekcji, eksportów trzyklasowych oraz sekwencji nadal prowadzą do ich wyników. Zapis `evaluations/*.json` wiąże ocenę z checkpointem, sumą zbioru i parametrami. Karty w `results/experiments` pozostają dostępne dla raportów oraz historycznych porównań.

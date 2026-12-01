@@ -10,12 +10,13 @@ requires-python = ">=3.11,<3.14"
 dependencies = ["opencv-python>=4.9,<5", "PyYAML>=6,<7", "streamlit>=1.66,<2", "huggingface_hub>=1,<3", "filelock>=3"]
 
 [project.optional-dependencies]
-wandb = ["wandb>=0.19.10,<1", "requests>=2.28,<3"]
+wandb = ["python-dotenv>=1", "wandb>=0.19.10,<1", "requests>=2.28,<3"]
 annotate = ["ultralytics==8.4.199", "matplotlib>=3.6"]
 test = ["pytest>=8,<10"]
 train = ["ultralytics==8.4.199", "scikit-learn"]
 tracking = ["lap>=0.5.12"]
 notebook = ["ipykernel>=6,<8"]
+analysis = ["transformers>=5,<6", "umap-learn>=0.5,<0.6"]
 
 [tool.setuptools.packages.find]
 include = ["pipelines*", "configs*", "services*"]

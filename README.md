@@ -28,12 +28,14 @@ Po przeniesieniu otwartych notebooków zamknij stare karty i otwórz pliki z now
 W istniejących konfiguracjach Run wskaż nową ścieżkę skryptu.
 
 Logika pozostaje w `services/`. Katalogi `data/`, `results/`, lokalne wagi i historyczne
-pliki `.backup` zachowały swoje miejsca. Checkpointy HF umożliwiają wznowienie na drugim komputerze. Opcjonalny prywatny projekt W&B zbiera metryki treningów.
+pliki `.backup` zachowały swoje miejsca. Wznowienie z HF wymaga checkpointu ze stanem optymalizatora oraz dostępu do źródeł użytej wersji. Opcjonalny prywatny projekt W&B zbiera metryki treningów.
 
 Szczegóły: [mapa pipeline’ów](docs/PIPELINES.md), [trening](docs/TRAINING.md),
-[dane](docs/DATA_MANAGEMENT.md), [architektura](ARCHITECTURE.md).
+[dane](docs/DATA_MANAGEMENT.md), [architektura](ARCHITECTURE.md), [publiczne API services](docs/SERVICES.md).
 
 ## Zbiory, trening i porównanie modeli
+
+Badanie marginesów zacznij od `pipelines/kontakt_i_jedzenie/otoczenie.ipynb`. Ustaw wersję, model, marginesy i epoki. Notebook korzysta ze wspólnej wersji przypadków i zapisuje każdy wariant w `results/runs/eating_context/`. Kolejne oznaczenia możesz zamrozić jako następną wersję. [Instrukcja treningu, wznowienia i synchronizacji](docs/TRAINING.md#nowy-eksperyment-klasyfikacji).
 
 Uruchom `python pipelines/dane/podzial_danych_treningowych.py` (lub Run w PyCharm).
 Edytor kafelkowy wymaga Streamlit >= 1.66, dostępnego w środowisku projektu.

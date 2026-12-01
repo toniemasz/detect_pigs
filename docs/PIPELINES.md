@@ -119,8 +119,7 @@ wyniki kontaktu i dotychczasową sesję oznaczania. Stare decyzje zostają zacho
 zmienione obrazy lub ramki wymagają ponownej oceny. Wyłączone przypadki pozostają
 w historii, ale nie są eksportowane. Strona pokazuje pełne zdjęcie i oba wycinki.
 
-Nowy eksport wymaga nowej nazwy katalogu. `PREVIOUS_DATASET` pozwala wykorzystać
-niezmienione wycinki wcześniejszego eksportu; wycinki są także zapamiętywane w sesji.
+Nowy eksport wymaga nowej nazwy katalogu. W notebooku 02 parametr `FROZEN` wskazuje wersję przypadków. Po zmianie anotacji wybierz nową wersję. Eksport i badania binarne korzystają ze wspólnego cache wycinków w `results/cache/eating`.
 Podział pochodzi z wybranej wersji zbioru i nie jest ponownie losowany. Detekcje
 oraz wyniki klasyfikacji są zapamiętywane według zawartości zdjęć, wag i parametrów.
 

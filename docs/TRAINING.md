@@ -31,7 +31,7 @@ W CV `MODE = None` automatycznie wybiera nowy trening lub wznowienie dla każdeg
 `HF_EVERY = 0` oznacza trening lokalny. Wartość dodatnia, np. `5`, włącza publikację po pierwszej epoce, co pięć epok oraz po końcowej walidacji. Wymaga dostępu do prywatnego datasetu `toniemasz/pig_detect` i uprawnień zapisu wyników. Wagi obu klasyfikatorów trafiają do oddzielnych katalogów wariantów. Wspólny `experiment.json` opisuje ich pochodzenie. Program sprawdza wersję zdalnego katalogu przed zapisem. Znacznik `completed.txt` powstaje w tym samym commicie co wyniki końcowe.
 
 1. Na drugim komputerze lub w Colabie przygotuj środowisko projektu. Dla detekcji pobierz klatki i katalog wersji, np. `hf.download_data(revision="SHA_DANYCH")` po `from services import huggingface as hf`. Pobieranie sprawdza rozmiary i sumy plików. Identyczne pliki zostają pominięte.
-2. Dla klasyfikacji udostępnij ten sam eksport z manifestem i wycinkami. Ustaw lokalne `DATASET`. Checkpoint HF zawiera wyniki treningu. Wycinki są częścią osobnego eksportu.
+2. Dla historycznej klasyfikacji bez referencji do zamrożonych przypadków udostępnij ten sam eksport z manifestem i wycinkami. Ustaw lokalne `DATASET`. Checkpoint HF zawiera wyniki treningu. Wycinki są częścią osobnego eksportu.
 3. Wybierz tę samą nazwę treningu, `MODE = 'resume'` i dodatnie `HF_EVERY`. Przy braku lokalnego katalogu notebook odtwarza checkpoint z konkretnej rewizji. Detekcja ponownie buduje obrazy i etykiety z zapisanej wersji oraz porównuje listy i sumy. Przy istniejącym katalogu używany jest lokalny checkpoint.
 4. Jeśli chcesz kontynuować lokalnie bez dalszych wysyłek, wywołaj najpierw `restore_training(RUN)` z `services.training` w pustym miejscu docelowym, potem ustaw `HF_EVERY = 0`. W Colabie zadbaj o zachowanie lokalnego katalogu wyników przed utratą runtime.
 
@@ -39,9 +39,9 @@ Historia sprzed tej zmiany może nie zawierać wspólnego manifestu klasyfikacji
 
 ## Prywatny projekt Weights & Biases
 
-W środowisku procesu notebooka ustaw `WANDB_ENTITY` na właściciela projektu i `WANDB_API_KEY` na jego klucz. W Colabie możesz pobrać klucz z Secrets. Integracja używa hostowanego W&B i projektu `detect_pigs`. Przy pierwszym połączeniu sprawdza widoczność projektu lub żąda utworzenia prywatnego projektu. Błąd połączenia lub brak potwierdzenia prywatności pozostawia metryki lokalnie.
+W lokalnym pliku `.env` w katalogu projektu albo w środowisku procesu notebooka ustaw `WANDB_ENTITY` na właściciela projektu i `WANDB_API_KEY` na jego klucz. W Colabie możesz pobrać klucz z Secrets. Integracja używa hostowanego W&B i projektu `detect_pigs`. Przy pierwszym połączeniu sprawdza widoczność projektu lub żąda utworzenia prywatnego projektu. Błąd połączenia lub brak potwierdzenia prywatności pozostawia metryki lokalnie.
 
-Grupy `pig`, `feeder` i `eating` odpowiadają zadaniom. Model startowy, SHA wag, Git commit, wersja i sumy zbioru oraz parametry trafiają do konfiguracji. `hf_catalog_revision` wskazuje rewizję zweryfikowaną względem lokalnego katalogu danych. Może być pusta dla lokalnej kopii o niepotwierdzonym pochodzeniu. Po udanej publikacji checkpointu w podsumowaniu pojawia się link do wyników na HF.
+Grupa opisuje pytanie badawcze, np. `eating_context` albo `detection_learning_curve`. Pole `task` opisuje zadanie: `pig`, `feeder` lub `eating`. Model startowy, SHA wag, Git commit, wersja i sumy zbioru oraz parametry trafiają do konfiguracji. `hf_catalog_revision` wskazuje rewizję zweryfikowaną względem lokalnego katalogu danych. Może być pusta dla lokalnej kopii o niepotwierdzonym pochodzeniu. Po udanej publikacji checkpointu w podsumowaniu pojawia się link do wyników na HF.
 
 | Wynik | Znaczenie |
 |---|---|
@@ -62,3 +62,25 @@ Polecenie przyjmuje również plik historycznej karty `results/experiments/.../r
 Do W&B trafiają metryki i konfiguracja. Callback Ultralytics publikujący obrazy i wagi zostaje wyłączony dla prowadzonego treningu. Ten przepływ notebookowy obsługuje jeden proces treningowy i jedno urządzenie.
 
 Dokumentacja dostawcy obejmuje konfigurację runów, wznawianie i śledzenie eksperymentów w planie Free. [W&B SDK](https://docs.wandb.ai/models/ref/python/functions/init) · [Wznawianie runów](https://docs.wandb.ai/models/runs/resuming) · [Cennik](https://wandb.ai/site/pricing)
+
+## Nowy eksperyment klasyfikacji
+
+1. Otwórz `pipelines/kontakt_i_jedzenie/otoczenie.ipynb`. Na początku ustaw np. `MODEL = 'yolo26n-cls.pt'`, `MARGINS = [0, 0.25, 0.5, 1.0]`, `EPOCHS = 60` i `IMGSZ = 224`. Ustaw `HF_EVERY = 5`, jeśli checkpointy mają trafiać na HF.
+2. Pierwsze uruchomienie tworzy `results/frozen/eating/pilot/v1.json` z zatwierdzonych decyzji sesji. Następne uruchomienia czytają tę wersję. `SOURCE_VERSION` wskazuje wersję detekcji, a `DATASET_VERSION` wersję decyzji klasyfikacyjnych. W pilotażu walidację stanowi cały kojec nagrania `rec_0002` z puli treningowej detekcji. Ustawienie `validation_recording=None` w `freeze_cases` zachowuje oryginalny podział. Osobny protokół lub fold zapisuj pod osobną nazwą katalogu manifestu.
+3. Komórka treningu przygotowuje wybrane reprezentacje, pomija ukończone warianty i wznawia warianty z checkpointem. Własny wariant dopisz do słownika `variants`. Do funkcji `prepare_input` przekaż rozmiar i wariant, np. `variant='margin_0.25', mark_target=True`. Każdy przebieg ma UUID zapisany w `model.yaml`. Ścieżka z nazwą wariantu i skrótem konfiguracji pozwala odnaleźć go po restarcie.
+4. Komórka oceny czyta `weights/best.pt`. W notebooku 13 wpisz ścieżki raportów do `EVALUATIONS`, aby porównać oceny. `precision` i `recall` w nowych raportach klasyfikacji są średnimi po klasach. Macierz binarna ma kolejność `not_eating`, `eating`. W eksporcie trzyklasowym kolejność folderów YOLO to `eating`, `not_eating`, `unknown`.
+5. Po dodatkowych oznaczeniach zapisz decyzje w dotychczasowym edytorze. Jeśli dodano także nagrania lub klatki, zapisz nową wersję źródłową na stronie podziału i ustaw `SOURCE_VERSION`. Zwiększ `DATASET_VERSION` i uruchom przygotowanie oraz trening. Wersja zawiera zatwierdzone przypadki wybranych klatek. Brak decyzji wyklucza przypadek, a `unknown` pozostaje dostępne do badania trzyklasowego.
+
+Na drugim komputerze podaj względną ścieżkę runu z HF, np. skopiowaną z katalogu wyników. Przywracanie wymaga przerwanego checkpointu.
+
+```python
+from configs.settings import ROOT
+from services.training import restore_training
+
+run = ROOT / 'results' / run_relative_path
+restore_training(run)
+```
+
+Dla nowej reprezentacji klasyfikacyjnej funkcja pobiera manifest i brakujące dostępne klatki, odtwarza wejście, a następnie sprawdza jego sumę. Uruchom notebook z tą samą wersją i konfiguracją. Dla sekwencji potrzebne są także oryginalne filmy, ekstrakcje i detektor o zapisanej sumie. Uruchom przygotowanie sekwencji, a następnie trening z tym samym trybem ResNet. Brak źródła lub inna suma uniemożliwia potwierdzenie zgodności. Dostępność wskazanych plików na HF sprawdza odczyt `hf.verify_remote_sources(paths, ROOT / 'data')`.
+
+Aby dosłać ukończony lokalnie run, wywołaj `hf.upload_checkpoint(run, run_relative_path, completed=True)` i sprawdź podgląd. Do zapisu użyj `dry_run=False` oraz `expected_revision` z podglądu. Znacznik zakończenia chroni checkpoint. Późniejsze, niezależne oceny można dosłać przez `hf.upload_results`. Metryki W&B można ponownie wysłać poleceniem `python -m services.wandb_tracking ŚCIEŻKA_RUNU`.

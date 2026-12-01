@@ -1,10 +1,10 @@
 """Przypadki kontaktu z etapu 10 i wspólne dane do klasyfikacji jedzenia."""
 import csv
 import hashlib
-import shutil
-from itertools import groupby
 import json
 import math
+import os
+import re
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -83,7 +83,7 @@ def collect_cases(runs, photo_ids=None):
 
 
 def read_frame(case):
-    path = case['source']
+    path = str(settings.ROOT / case['source'])
     if case['video']:
         cap = cv2.VideoCapture(path)
         try:
@@ -102,7 +102,7 @@ def read_frame(case):
         frame = cv2.imread(path)
         if frame is None:
             raise OSError(f'Nie można odczytać {path}')
-    if case.get('frame_sha256') and hashlib.sha256(frame.tobytes()).hexdigest() != case['frame_sha256']:
+    if case['video'] and case.get('frame_sha256') and hashlib.sha256(frame.tobytes()).hexdigest() != case['frame_sha256']:
         raise ValueError(f'{path}: klatka filmu zmieniła się od przygotowania przypadku.')
     return frame
 
@@ -284,112 +284,259 @@ def approved_cases(folder):
     return sorted(approved, key=lambda c: tuple(c[k] for k in KEY))
 
 
-def export_dataset(review, destination, size=224, *, dataset_name='jasne_v1', dataset_version=None, previous=None):
+BINARY_TARGET = {'not_eating': 0, 'eating': 1}
+
+
+def freeze_cases(review, destination, dataset_name, dataset_version, *, validation_recording=None):
+    """Zapisz wersję decyzji oraz podział. Kolejne treningi czytają tylko ten plik."""
+    from .datasets import classification_split, pen_key
+
+    if destination.is_file():
+        saved = json.loads(destination.read_text(encoding='utf-8'))
+        source = saved['source_dataset']
+        if (source['dataset_name'] != dataset_name or dataset_version not in (None, source['dataset_version'])
+                or saved['review'] != Path(review).name or saved['validation_recording'] != validation_recording):
+            raise ValueError('Parametry źródła lub podziału różnią się od zapisanej wersji. Wybierz nowy manifest.')
+        return destination
+    dataset = load_dataset(dataset_name, dataset_version)
+    records = dataset['recording_metadata']
+    split, parts, pens = classification_split(dataset, validation_recording)
+    frames = {(i, Path(s['image'].replace('\\', '/')).stem): s
+              for i in parts for s in dataset['samples'][i]}
+    cases, seen, verified = [], {}, set()
+    with FileLock(Path(review) / '.review.lock'):
+        approved = approved_cases(review)
+        contact = json.loads((Path(review) / 'cases.json').read_text())['parameters']
+    for field in ('pig_model', 'feeder_model'):
+        if contact.get(field):
+            path = Path(contact[field])
+            if path.is_relative_to(settings.ROOT):
+                contact[field] = path.relative_to(settings.ROOT).as_posix()
+    for case in approved:
+        sample = frames.get((case['recording_id'], case['frame_id']))
+        if sample is None:
+            continue
+        part = parts[case['recording_id']]
+        checksum = case.get('frame_sha256' if case['video'] else 'image_sha256')
+        if not checksum or (not case['video'] and checksum != sample['image_sha256']):
+            raise ValueError(f"{case['frame_id']}: niezgodne źródło zatwierdzenia.")
+        if seen.setdefault(checksum, part) != part:
+            raise ValueError('Ta sama klatka występuje w różnych częściach.')
+        source = (Path(records[case['recording_id']]['filepath']) if case['video']
+                  else Path(sample['image'].replace('\\', '/')))
+        portable = (settings.ROOT / source).absolute().relative_to(settings.ROOT).as_posix()
+        if not re.fullmatch(r'[\w-]+_F[0-9]+', case['frame_id']) or type(case['pig_id']) != int:
+            raise ValueError('Nieprawidłowy identyfikator przypadku.')
+        if (portable, case['frame'], checksum) not in verified:
+            read_frame(dict(case, source=portable))
+            verified.add((portable, case['frame'], checksum))
+        row = {k: case[k] for k in (*KEY, 'frame', 'video', 'pig', 'feeder', 'label')}
+        cases.append(dict(row, source=portable, split=part, approved=True,
+                          case_id=f"{case['frame_id']}_P{case['pig_id']}", **{
+                              'frame_sha256' if case['video'] else 'image_sha256': checksum}))
+    if not cases:
+        raise ValueError('Brak zatwierdzonych przypadków w wybranym zbiorze.')
+    manifest = dict(schema_version=1, source_dataset=dataset_reference(dataset), review=Path(review).name,
+                    purpose=dataset['purpose'], contact=contact, split=split, pens={i: pen_key(i, records) for i in parts},
+                    validation_recording=validation_recording, approved_in_review=len(approved), cases=cases)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(destination.parent / '.versions.lock'):
+        previous = [p for p in destination.parent.glob('v*.json') if re.fullmatch(r'v[1-9][0-9]*', p.stem)
+                    and p != destination]
+        for path in previous:
+            older = json.loads(path.read_text(encoding='utf-8'))
+            assignments = {tuple(older['pens'][i]): part for part, ids in older['split'].items() for i in ids}
+            if any(assignments.get(pen) not in (None, part) for pen, part in pens.items()):
+                raise ValueError('Zmieniono przypisanie kojca. Użyj osobnej nazwy protokołu.')
+        write_new(destination, json.dumps(manifest, ensure_ascii=False, indent=2).encode())
+    return destination
+
+
+def classification_cases(manifest, classes='binary'):
+    frozen = json.loads(manifest.read_text(encoding='utf-8'))
+    if frozen['schema_version'] != 1:
+        raise ValueError('Nieobsługiwana wersja manifestu klasyfikacji.')
+    ids = set()
+    for case in frozen['cases']:
+        ident = case['case_id']
+        if (not re.fullmatch(r'[\w-]+_F[0-9]+_P[0-9]+', ident) or ident in ids
+                or case['split'] not in ('train', 'val', 'test')
+                or case['recording_id'] not in frozen['split'][case['split']]
+                or case['label'] not in CLASSES or case['approved'] is not True):
+            raise ValueError(f'{ident}: niezgodny przypadek klasyfikacyjny.')
+        ids.add(ident)
+    mapping = BINARY_TARGET if classes == 'binary' else {name: i for i, name in enumerate(CLASSES)}
+    if classes not in ('binary', 'three_class'):
+        raise ValueError('Wybierz binary lub three_class.')
+    rows = [dict(c, target=mapping[c['label']]) for c in frozen['cases']
+            if c['approved'] and c['label'] in mapping]
+    if frozen['purpose'] == 'training':
+        train = {r['target'] for r in rows if r['split'] == 'train'}
+        val = {r['target'] for r in rows if r['split'] == 'val'}
+        if train != set(mapping.values()) or not val or (classes == 'binary' and len(val) != 2):
+            raise ValueError('Sprawdź pokrycie klas w treningu i walidacji.')
+    if not rows:
+        raise ValueError('Brak zatwierdzonych przypadków wybranych klas.')
+    frame = pd.DataFrame(rows)
+    frame.attrs['purpose'] = frozen['purpose']
+    return frame
+
+
+def prepare_input(manifest, *, size, variant, mark_target=False, train_ids=None, classes='binary', previous=None):
+    """Odtwórz dokładną reprezentację YOLO z zamrożonej wersji przypadków."""
+    from io import BytesIO
+
+    root = settings.ROOT / 'results'
+    cases = classification_cases(manifest, classes)
+    if train_ids is not None:
+        selected = set(train_ids)
+        train = cases[cases.split == 'train']
+        if len(selected) != len(train_ids) or selected - set(train.case_id):
+            raise ValueError('Podzbiór zawiera powtórzone lub nieznane przypadki treningowe.')
+        cases = cases[(cases.split != 'train') | cases.case_id.isin(selected)]
+    if train_ids is not None and len(set(cases[cases.split == 'train'].target)) != cases.target.nunique():
+        raise ValueError('Podzbiór treningowy wymaga obu klas.')
+    representation = dict(version=1, size=size, variant=variant, mark_target=mark_target, classes=classes)
+    identity = dict(task='eating', dataset_name=manifest.parent.name, dataset_version=manifest.stem,
+                    dataset_sha256=digest(manifest), manifest=manifest.relative_to(root).as_posix(),
+                    representation=representation, purpose=cases.attrs['purpose'],
+                    classes=BINARY_TARGET if classes == 'binary' else {label: i for i, label in enumerate(CLASSES)})
+    if train_ids is not None:
+        identity['train_ids'] = sorted(train_ids)
+    fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
+    folder = root / 'cache/eating/inputs' / fingerprint
+    folder.mkdir(parents=True, exist_ok=True)
+    expected = {}
+    checksums = {}
+    reusable = {}
+    if previous is not None:
+        old = json.loads((Path(previous) / 'manifest.json').read_text(encoding='utf-8'))
+        if old['size'] == size and variant in VARIANTS and not mark_target:
+            reusable = {tuple(c[k] for k in KEY): c for c in old['cases']}
+    with FileLock(folder / '.prepare.lock'):
+        for case in cases.to_dict('records'):
+            source_hash = case['frame_sha256'] if case['video'] else case['image_sha256']
+            key = [source_hash, case['pig'], case['feeder'], size, variant, mark_target, representation['version']]
+            signature = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
+            cache = root / 'cache/eating/crops' / signature[:2] / signature
+            cache.mkdir(parents=True, exist_ok=True)
+            image = cache / 'crop.png'
+            receipt = cache / 'sha256'
+            with FileLock(cache / '.lock'):
+                prior = reusable.get(tuple(case[k] for k in KEY))
+                if not receipt.exists() and prior and prior.get('crop_sha256', {}).get(variant):
+                    hash_key = 'frame_sha256' if case['video'] else 'image_sha256'
+                    if all(case.get(k) == prior.get(k) for k in ('pig', 'feeder', hash_key)):
+                        old_crop = Path(previous) / variant / prior['split'] / prior['label'] / prior['file']
+                        if digest(old_crop) != prior['crop_sha256'][variant]:
+                            raise ValueError(f'{old_crop}: zmieniony wycinek wcześniejszego eksportu.')
+                        write_new(image, old_crop.read_bytes())
+                        atomic_write(receipt, prior['crop_sha256'][variant])
+                if not receipt.exists():
+                    frame = read_frame(case)
+                    if variant in VARIANTS and not mark_target:
+                        views = crops(frame, case['pig'], case['feeder'])
+                    else:
+                        margin = 0 if variant in ('pig_only', 'full_feeder') else float(variant.removeprefix('margin_'))
+                        views = crops(frame, case['pig'], case['feeder'], margins=[margin],
+                                      include_feeder=variant == 'full_feeder', mark_target=mark_target)
+                    buffer = BytesIO()
+                    classifier_image(views[variant], size).save(buffer, format='PNG')
+                    write_new(image, buffer.getvalue())
+                    atomic_write(receipt, digest(image))
+                checksum = receipt.read_text()
+                if digest(image) != checksum:
+                    raise ValueError(f'{image}: uszkodzony cache.')
+            if checksums.setdefault(checksum, case['split']) != case['split']:
+                raise ValueError('Ten sam wycinek występuje w różnych częściach.')
+            category = str(case['target']) if classes == 'binary' else case['label']
+            target = folder / case['split'] / category / (case['case_id'] + '.png')
+            if target in expected:
+                raise ValueError(f'{target}: powtórzony identyfikator przypadku.')
+            expected[target] = checksum
+            if not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.link(image, target)
+            elif digest(target) != checksum:
+                raise ValueError(f'{target}: zmieniony wycinek.')
+        from ultralytics.data.utils import IMG_FORMATS
+        actual = {p for p in folder.rglob('*') if p.suffix[1:].lower() in IMG_FORMATS}
+        if expected.keys() != actual:
+            raise ValueError(f'{folder}: pliki spoza zamrożonego zbioru.')
+    identity['counts'] = cases.split.value_counts().to_dict()
+    identity['input_sha256'] = hashlib.sha256(json.dumps(
+        sorted((p.relative_to(folder).as_posix(), checksum) for p, checksum in expected.items())).encode()).hexdigest()
+    return folder, identity
+
+
+def export_dataset(review, destination, size=224, *, dataset_name='jasne_v1', dataset_version=None,
+                   previous=None, frozen=None):
+    """Eksport zgodny z notebookami trzyklasowymi oraz ich historycznym układem katalogów."""
     if destination.exists():
         raise FileExistsError(destination)
-    selected = load_dataset(dataset_name, dataset_version)
-    frames = {Path(sample['image']).stem: sample for samples in selected['samples'].values() for sample in samples}
-    approved = approved_cases(review)
-    cases = [case for case in approved if case['frame_id'] in frames]
-    print(f'Wybrano {len(cases)} z {len(approved)} zatwierdzonych przypadków według wersji zbioru.')
-    split = saved_split((case['recording_id'] for case in cases),
-                        dataset_name=dataset_name, dataset_version=selected['version'])
-    from .datasets import leakage_warnings
-    conflicts = leakage_warnings(split, selected['recording_metadata'])
-    if conflicts:
-        raise ValueError(conflicts[0])
-    parts = {ident: part for part, ids in split.items() for ident in ids}
-    for case in cases:
-        if case['recording_id'] not in parts:
-            raise ValueError(f"Przypisz {case['recording_id']} do części zbioru.")
-        sample = frames[case['frame_id']]
-        if digest(settings.ROOT / sample['image']) != sample['image_sha256']:
-            raise ValueError(f"{case['frame_id']}: zmieniona klatka wybranego zbioru.")
-        if not case['video'] and digest(Path(case['source'])) != sample['image_sha256']:
-            raise ValueError(f"{case['frame_id']}: źródło przypadku nie jest zdjęciem z wybranej wersji zbioru.")
-        if case['video']:
-            from .frames import read_extraction
-            from .recordings import source_signature
-            plan = read_extraction(case['recording_id'])
-            if (Path(case['source']).resolve() != absolute(plan['recording_snapshot']['filepath'])
-                    or source_signature(Path(case['source'])) != plan['source_signature']):
-                raise ValueError('Film przypadku różni się od źródła zapisanej ekstrakcji.')
-        else:
-            if case.get('image_sha256') and case['image_sha256'] != sample['image_sha256']:
-                raise ValueError(f"{case['frame_id']}: decyzja dotyczy wcześniejszej wersji zdjęcia. Przygotuj przypadek ponownie.")
-            case['image_sha256'] = sample['image_sha256']
-        case['split'] = parts[case['recording_id']]
-        case['file'] = f"{case['frame_id']}_P{case['pig_id']}.png"
-    if selected['purpose'] == 'training' and {c['label'] for c in cases if c['split'] == 'train'} != set(CLASSES):
-        raise ValueError('Trening wymaga zatwierdzonych przykładów wszystkich trzech klas.')
-    if any(not any(c['split'] == p for c in cases) for p in ('val', 'test') if selected['recordings'][p]):
-        raise ValueError('Walidacja i test wymagają zatwierdzonych przykładów.')
+    root = settings.ROOT / 'results'
+    if frozen is None:
+        frozen = root / 'frozen/eating' / destination.name / 'v1.json'
+    if not frozen.exists():
+        freeze_cases(review, frozen, dataset_name, dataset_version)
+    source = json.loads(frozen.read_text(encoding='utf-8'))
+    cases = [dict(c, file=c['case_id'] + '.png', crop_sha256={}) for c in source['cases']]
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as tmp:
-        stage = Path(tmp)
+        stage = Path(tmp) / 'dataset'
         for variant in VARIANTS:
-            for part in split:
-                for label in CLASSES:
-                    (stage / variant / part / label).mkdir(parents=True)
-        parameters = json.loads((review / 'cases.json').read_text())['parameters']
-        old = json.loads((Path(previous) / 'manifest.json').read_text()) if previous else {}
-        reusable = {c['crop_signature']: c for c in old.get('cases', []) if c.get('crop_signature')}
-        reused = created = 0
-        for _, group in groupby(cases, key=lambda c: c['frame_id']):
-            group = list(group)
-            frame = read_frame(group[0]) if group[0]['video'] else None
-            for case in group:
-                if case['video']:
-                    case['frame_sha256'] = hashlib.sha256(frame.tobytes()).hexdigest()
-                geometry = {k: case[k] for k in ('source', 'frame', 'video', 'pig', 'feeder')}
-                geometry.update(image=case.get('image_sha256'), video_frame=case.get('frame_sha256'), size=size, format=1)
-                signature = hashlib.sha256(json.dumps(geometry, sort_keys=True).encode()).hexdigest()
-                case['crop_signature'] = signature
-                case['crop_sha256'] = {}
-                prior = reusable.get(signature)
-                cached = Path(review) / 'crops' / signature
-                cache_manifest = cached / 'hashes.json'
-                cached_hashes = json.loads(cache_manifest.read_text()) if cache_manifest.exists() else {}
-                views = None
-                for variant in VARIANTS:
-                    path = stage / variant / case['split'] / case['label'] / case['file']
-                    if prior is not None:
-                        source = Path(previous) / variant / prior['split'] / prior['label'] / prior['file']
-                        if digest(source) != prior['crop_sha256'][variant]:
-                            raise ValueError(f'{source}: zmieniony wcześniejszy wycinek.')
-                        shutil.copyfile(source, path)
-                        reused += 1
-                    elif variant in cached_hashes:
-                        source = cached / f'{variant}.png'
-                        if digest(source) != cached_hashes[variant]:
-                            raise ValueError(f'{source}: zmieniony wycinek w cache.')
-                        shutil.copyfile(source, path)
-                        reused += 1
-                    else:
-                        if frame is None:
-                            frame = read_frame(case)
-                        if views is None:
-                            views = crops(frame, case['pig'], case['feeder'])
-                        classifier_image(views[variant], size).save(path)
-                        created += 1
-                    case['crop_sha256'][variant] = digest(path)
-                    cached.mkdir(parents=True, exist_ok=True)
-                    if variant not in cached_hashes:
-                        write_new(cached / f'{variant}.png', path.read_bytes())
-                        cached_hashes[variant] = case['crop_sha256'][variant]
-                        atomic_write(cache_manifest, json.dumps(cached_hashes))
-        manifest = dict(schema_version=2, size=size, split=split, contact=parameters, cases=cases,
-                        recording_metadata=selected['recording_metadata'],
-                        purpose=selected['purpose'], **dataset_reference(selected))
-        (stage / 'manifest.json').write_text(json.dumps(manifest, indent=2))
-        print(f'Wycinki: wykorzystano {reused}, utworzono {created}.')
-        destination.mkdir()
-        try:
-            stage.rename(destination)
-        except OSError:
-            destination.rmdir()
-            raise
+            folder, identity = prepare_input(frozen, size=size, variant=variant, classes='three_class', previous=previous)
+            for case in cases:
+                relative = Path(case['split']) / case['label'] / case['file']
+                target = stage / variant / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                os.link(folder / relative, target)
+                case['crop_sha256'][variant] = digest(target)
+        manifest = dict(schema_version=3, size=size, split=source['split'], cases=cases,
+                        contact=source['contact'], purpose=source['purpose'], **source['source_dataset'],
+                        frozen=identity['manifest'], frozen_sha256=identity['dataset_sha256'],
+                        recording_metadata={k: dict(zip(('farm', 'building', 'pen'), v))
+                                            for k, v in source['pens'].items()})
+        write_new(stage / 'manifest.json', json.dumps(manifest, indent=2).encode())
+        if destination.exists():
+            raise FileExistsError(destination)
+        stage.rename(destination)
     return destination
+
+
+def verify_export(dataset, manifest, variants, recordings):
+    split = manifest['split']
+    parts_by_recording, parts_by_pen, parts_by_image, parts_by_source = {}, {}, {}, {}
+    for part, ids in split.items():
+        for ident in ids:
+            pen = tuple(str(recordings[ident].get(k) or '').strip() for k in ('farm', 'building', 'pen'))
+            if not all(pen):
+                raise ValueError(f'{ident}: brak metadanych kojca.')
+            if parts_by_recording.setdefault(ident, part) != part or parts_by_pen.setdefault(pen, part) != part:
+                raise ValueError('Nagranie lub kojec występuje w różnych częściach.')
+    if {c['label'] for c in manifest['cases'] if c['split'] == 'train'} != set(CLASSES):
+        raise ValueError('Trening wymaga zatwierdzonych przykładów wszystkich klas.')
+    if not split['train'] or not split['val']:
+        raise ValueError('Trening wymaga części train i val.')
+    for variant in variants:
+        for case in manifest['cases']:
+            if case['label'] not in CLASSES or case['recording_id'] not in split[case['split']]:
+                raise ValueError('Przypadek ma niezgodną klasę lub podział.')
+            source_hash = case.get('image_sha256') or case.get('frame_sha256')
+            if source_hash and parts_by_source.setdefault(source_hash, case['split']) != case['split']:
+                raise ValueError('To samo zdjęcie źródłowe występuje w różnych częściach.')
+            path = dataset / variant / case['split'] / case['label'] / case['file']
+            checksum = digest(path)
+            if case.get('crop_sha256') and checksum != case['crop_sha256'][variant]:
+                raise ValueError(f'{path}: zmieniono wycinek.')
+            if parts_by_image.setdefault(checksum, case['split']) != case['split']:
+                raise ValueError('Identyczny wycinek występuje w różnych częściach.')
+        expected = {str(Path(c['split']) / c['label'] / c['file']) for c in manifest['cases']}
+        actual = {str(p.relative_to(dataset / variant)) for p in (dataset / variant).glob('*/*/*') if p.is_file() and p.suffix.lower() in {'.png','.jpg','.jpeg','.bmp','.webp'}}
+        if actual != expected:
+            raise ValueError(f'{variant}: pliki nie odpowiadają manifestowi.')
+    if any(not c.get('crop_sha256') for c in manifest['cases']):
+        print('Historyczny manifest: brak zapisanych sum części wycinków; bieżące pliki sprawdzono pod kątem powtórzeń.')
 
 
 def probabilities(model, images, size, *, device=None, batch_size=32, cache=None):

@@ -17,6 +17,9 @@ data/
 └── backups/                     # istniejące kopie rejestrów wykonywane przez narzędzia
 
 results/
+├── frozen/eating/<protokół>/vN.json  # zatwierdzone przypadki, źródła i przydział kojców
+├── runs/<grupa>/<wariant>/       # nowe binarne treningi porównawcze
+├── cache/eating/                 # odtwarzalne wycinki i katalogi wejściowe YOLO
 ├── training/                    # treningi detektora świń
 ├── feeder_detection/            # detekcja paśników
 ├── pig_feeder_contact/          # kontakt

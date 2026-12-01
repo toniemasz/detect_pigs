@@ -1,8 +1,8 @@
 """Treningi YOLO, odtwarzanie checkpointów i bezpieczna ewaluacja."""
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 import csv
 from datetime import datetime, timezone
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 import json
 import platform
 import subprocess
@@ -10,7 +10,7 @@ import time
 from uuid import uuid4
 from pathlib import Path
 import shutil
-from tempfile import mkdtemp, TemporaryDirectory
+from tempfile import TemporaryDirectory
 
 import yaml
 
@@ -34,13 +34,26 @@ def restore_training(run, *, revision=hf.BRANCH):
         stage = Path(tmp)
         hf.download_results(key, results_root=stage, revision=status['revision'])
         copy = stage / key
+        info_path = copy / 'model.yaml'
+        info = yaml.safe_load(info_path.read_text(encoding='utf-8')) if info_path.is_file() else {}
         folder = copy / 'dataset'
         if folder.is_dir():
             snapshot = yaml.safe_load((folder / 'experiment.yaml').read_text(encoding='utf-8'))
+            revision = info.get('hf_catalog_revision') or status['revision']
+            hf.download_missing_data(settings.DATA, ['metadata/datasets.json'], revision)
             dataset = load_dataset(snapshot['dataset_name'], snapshot['dataset_version'])
             split = snapshot['recordings']
+            images = [line.rsplit('/', 1)[-1] for part, ids in split.items() if ids
+                      for line in (folder / f'{part}.txt').read_text().splitlines()]
+            hf.download_missing_data(settings.DATA, [f"frames/{name.split('_F')[0]}/{name}" for name in images], revision)
             rebuilt = stage / 'rebuilt'
-            write_detection_dataset(rebuilt, dataset, split, feeder=snapshot['class_name'] == 'feeder')
+            feeder = snapshot['class_name'] == 'feeder'
+            if snapshot.get('subset'):
+                from .datasets import detection_subset
+                names = [Path(line).name for line in (folder / 'train.txt').read_text().splitlines()]
+                detection_subset(rebuilt, dataset, split, names, feeder=feeder)
+            else:
+                write_detection_dataset(rebuilt, dataset, split, feeder=feeder)
             prepared = rebuilt / 'dataset'
             reproduced = yaml.safe_load((prepared / 'experiment.yaml').read_text(encoding='utf-8'))
             if reproduced != snapshot:
@@ -56,9 +69,35 @@ def restore_training(run, *, revision=hf.BRANCH):
             if {**original, 'path': config['path']} != config:
                 raise ValueError('Konfiguracja YOLO różni się od zamrożonego podziału.')
             atomic_write(folder / 'dataset.yaml', yaml.safe_dump(config, sort_keys=False))
-        if key.startswith('eating_classification/training/') and run.name in ('pig_only', 'pig_feeder'):
+        identity = info.get('data') or {}
+        if identity.get('frozen'):
+            from .eating import export_dataset
+            manifest = hf.restore_case_manifest(settings.ROOT, dict(manifest=identity['frozen'],
+                                              dataset_sha256=identity['frozen_sha256']), status['revision'])
+            relative = hf.relative_path(identity['export_path'])
+            if not relative.startswith('eating_classification/datasets/'):
+                raise ValueError('Nieprawidłowa ścieżka eksportu.')
+            exported = settings.ROOT / 'results' / relative
+            if not exported.exists():
+                export_dataset(None, exported, identity['size'], frozen=manifest)
+            if digest(exported / 'manifest.json') != identity['dataset_sha256']:
+                raise ValueError('Eksport nie odtwarza manifestu treningu.')
+        if identity.get('manifest') and info.get('group') == 'eating_sequence':
+            hf.restore_case_manifest(settings.ROOT, identity, status['revision'])
+        if identity.get('manifest') and identity.get('representation', {}).get('version'):
+            from .eating import prepare_input
+            manifest = hf.restore_case_manifest(settings.ROOT, identity, status['revision'])
+            recipe = dict(identity['representation'])
+            if recipe.pop('version') != 1:
+                raise ValueError('Nieobsługiwana wersja reprezentacji.')
+            _, rebuilt = prepare_input(manifest, **recipe, train_ids=identity.get('train_ids'))
+            if rebuilt != identity:
+                raise ValueError('Odtworzone wejście różni się od użytego w treningu.')
+        if key.startswith('eating_classification/training/'):
             hf.download_classifier_info(key, stage, status['revision'])
-            write_new(run.parent / 'experiment.json', (copy.parent / 'experiment.json').read_bytes())
+            parent_info = copy.parent / 'experiment.json'
+            if parent_info.is_file():
+                write_new(run.parent / 'experiment.json', parent_info.read_bytes())
         write_json(copy / '.restored.json', {'revision': status['revision'],
                    'checkpoint_sha256': digest(copy / 'weights/last.pt')})
         write_json(copy / '.hf_checkpoint.json', dict(revision=status['revision'], url=hf.result_url(key, status['revision'])))
@@ -103,58 +142,131 @@ def _lineage(source, run):
     return training_history(parent)
 
 
+def next_mode(run):
+    outcome = run / 'outcome.json'
+    if outcome.is_file() and json.loads(outcome.read_text())['status'] == 'completed':
+        if not (run / 'weights/best.pt').is_file():
+            raise FileNotFoundError(run / 'weights/best.pt')
+        return None
+    return 'resume' if (run / 'weights/last.pt').is_file() else 'new'
+
+
 @contextmanager
-def training_session(run, source, mode, parameters, *, data=None, identity=None, checkpoint_every=0):
-    """Przygotuj model i argumenty dla jawnego model.train() w notebooku."""
-    from ultralytics import YOLO
+def run_session(run, source, mode, parameters, identity, group, *, weights=None, lineage=None,
+                model=None, checkpoint_every=0, architecture=None):
+    """Zapis cyklu życia wspólny dla natywnego treningu PyTorch i Ultralytics."""
+    from .wandb_tracking import tracking
+
+    run = Path(run).resolve()
+    if identity.get('purpose') == 'evaluation':
+        raise ValueError('Wybrany zbiór służy wyłącznie do oceny.')
     if mode not in ('new', 'resume', 'finetune'):
         raise ValueError('Wybierz new, resume lub finetune.')
-    run = Path(run).resolve()
-    task = 'classify' if identity and identity.get('task') == 'eating' else 'detect'
+    run.mkdir(parents=True, exist_ok=True)
+    source_path = Path(source)
+    source_name = source_path.relative_to(settings.ROOT).as_posix() if source_path.is_relative_to(settings.ROOT) else str(source)
     with training_lock(run):
-        data = Path(data).resolve() if data is not None else verify_dataset(run)
-        identity = identity if identity is not None else detection_identity(run)
         info_path = run / 'model.yaml'
+        outcome_path = run / 'outcome.json'
+        previous = json.loads(outcome_path.read_text()) if outcome_path.exists() else {}
+        if previous.get('status') == 'completed':
+            raise FileExistsError(f'{run}: trening został zakończony.')
         if mode == 'resume':
-            model = load_resume_model(run, data)
+            if not (run / 'weights/last.pt').is_file():
+                raise FileNotFoundError(run / 'weights/last.pt')
             info = yaml.safe_load(info_path.read_text(encoding='utf-8')) if info_path.exists() else {}
             if info.get('data') is not None and info['data'] != identity:
                 raise ValueError('Dane różnią się od zapisanych na początku treningu.')
-            options = dict(resume=True, data=str(data), save_dir=str(run), device=parameters.get('device'))
+            saved = info.get('parameters', {})
+            if 'group' in info and {k: v for k, v in saved.items() if k != 'device'} != {
+                    k: v for k, v in parameters.items() if k != 'device'}:
+                raise ValueError('Zmiana parametrów wymaga nowego treningu.')
+            if info.get('group') and (info['group'] != group or info['model'] != source_name):
+                raise ValueError('Zmiana modelu lub grupy wymaga nowego treningu.')
         else:
-            if any((run / name).exists() for name in ('args.yaml', 'weights', 'model.yaml', 'config.yaml', 'results.csv')):
+            if previous or any((run / n).exists() for n in ('args.yaml','weights','model.yaml','config.yaml','results.csv')):
                 raise FileExistsError(f'{run}: wybierz nową nazwę albo resume.')
-            if mode == 'finetune' and (Path(source).suffix != '.pt' or not Path(source).is_file()):
-                raise ValueError('Fine-tuning wymaga ścieżki do wcześniejszych wag .pt.')
-            lineage = _lineage(source, run) if mode == 'finetune' and task == 'detect' else []
-            model = YOLO(str(source), task=task)
-            if model.task != task:
-                raise ValueError(f'Model powinien obsługiwać zadanie {task}.')
-            weights = Path(model.ckpt_path or source)
             try:
                 commit = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=settings.ROOT,
                                         capture_output=True, text=True).stdout.strip() or None
+                changed = subprocess.run(['git', 'status', '--porcelain'], cwd=settings.ROOT,
+                                         capture_output=True, text=True)
+                dirty = bool(changed.stdout) if changed.returncode == 0 else None
             except FileNotFoundError:
-                commit = None
-            info = dict(model=str(source), source_sha256=digest(weights) if weights.is_file() else None,
-                        ultralytics=version('ultralytics'), run_id=uuid4().hex, mode=mode,
-                        started_at=datetime.now(timezone.utc).isoformat(), git_commit=commit,
+                commit = dirty = None
+            parent = Path(source).parent.parent / 'model.yaml'
+            parent_id = None
+            if mode == 'finetune' and parent.is_file():
+                parent_id = yaml.safe_load(parent.read_text(encoding='utf-8')).get('run_id')
+            libraries = {}
+            for package in ('torch', 'torchvision', 'numpy', 'pillow', 'opencv-python', 'ultralytics'):
+                try:
+                    libraries[package] = version(package)
+                except PackageNotFoundError:
+                    continue
+            info = dict(schema_version=1, model=source_name, architecture=architecture, source_sha256=digest(weights) if weights and weights.is_file() else None,
+                        ultralytics=libraries.get('ultralytics'), libraries=libraries, python=platform.python_version(),
+                        run_id=uuid4().hex, name=run.name, group=group, mode=mode, parent_run_id=parent_id,
+                        started_at=datetime.now(timezone.utc).isoformat(), git_commit=commit, git_dirty=dirty,
                         platform=platform.platform(), task=identity['task'], data=identity,
-                        parameters=parameters, lineage=lineage, hf_repo=hf.REPO_ID,
+                        parameters=parameters, lineage=lineage or [], hf_repo=hf.REPO_ID,
                         hf_catalog_revision=hf.catalog_revision(settings.DATA, online=bool(checkpoint_every)))
-            options = dict(data=str(data), project=str(run.parent), name=run.name, exist_ok=True, **parameters)
-        outcome_path = run / 'outcome.json'
-        previous = json.loads(outcome_path.read_text()) if mode == 'resume' and outcome_path.exists() else {}
+            atomic_write(info_path, yaml.safe_dump(info, sort_keys=False))
         elapsed = previous.get('training_seconds', 0)
         started = time.monotonic()
-        outcome = dict(status='running', training_seconds=elapsed)
+        outcome = dict(status='running', training_seconds=elapsed, device=parameters.get('device'))
 
         def finish(status):
             outcome.update(status=status, training_seconds=elapsed + time.monotonic() - started)
             write_json(outcome_path, outcome)
 
+        finish('running')
+        with tracking(run, model):
+            try:
+                yield outcome, finish
+                if outcome['status'] == 'running':
+                    finish('interrupted')
+            except BaseException as exc:
+                if outcome['status'] != 'completed':
+                    finish('interrupted' if isinstance(exc, KeyboardInterrupt) else 'failed')
+                raise
+
+
+@contextmanager
+def training_session(run, source, mode, parameters, *, data=None, identity=None, checkpoint_every=0, group=None):
+    """Przygotuj model i argumenty dla jawnego model.train() w notebooku."""
+    from ultralytics import YOLO
+
+    run = Path(run).resolve()
+    data = Path(data).resolve() if data is not None else verify_dataset(run)
+    identity = identity if identity is not None else detection_identity(run)
+    task = 'classify' if identity['task'] == 'eating' else 'detect'
+    group = group or {'eating': 'eating_models', 'feeder': 'feeder_detection', 'pig': 'detection_models'}[identity['task']]
+    if mode not in ('new', 'resume', 'finetune'):
+        raise ValueError('Wybierz new, resume lub finetune.')
+    if mode == 'resume':
+        checkpoint_hash = digest(run / 'weights/last.pt')
+        model = load_resume_model(run, data)
+        options = dict(resume=True, data=str(data), save_dir=str(run), device=parameters.get('device'))
+    else:
+        if mode == 'finetune' and (Path(source).suffix != '.pt' or not Path(source).is_file()):
+            raise ValueError('Fine-tuning wymaga ścieżki do wcześniejszych wag .pt.')
+        model = YOLO(str(source), task=task)
+        if model.task != task:
+            raise ValueError(f'Model powinien obsługiwać zadanie {task}.')
+        options = dict(data=str(data), project=str(run.parent), name=run.name, exist_ok=True, **parameters)
+    lineage = _lineage(source, run) if mode == 'finetune' and task == 'detect' else []
+    weights = Path(model.ckpt_path or source)
+    config = getattr(model.model, 'yaml', {})
+    architecture = config.get('yaml_file') if isinstance(config, dict) else None
+    with run_session(run, source, mode, parameters, identity, group, weights=weights, lineage=lineage,
+                     model=model, checkpoint_every=checkpoint_every, architecture=architecture or Path(source).stem) as (outcome, finish):
+        if mode == 'resume' and digest(run / 'weights/last.pt') != checkpoint_hash:
+            raise RuntimeError('Checkpoint zmienił się podczas otwierania treningu.')
+
         def final_validation(trainer):
             if trainer.best.is_file() and not trainer.validator.training:
+                outcome['best_sha256'] = digest(trainer.best)
                 outcome['best/val'] = {k: float(v) for k, v in trainer.metrics.items()}
             finish('completed')
 
@@ -175,16 +287,7 @@ def training_session(run, source, mode, parameters, *, data=None, identity=None,
         if checkpoint_every:
             key = run.relative_to(settings.ROOT / 'results').as_posix()
             hf.attach_checkpoints(model, run, key, mode, checkpoint_every)
-        if mode != 'resume':
-            atomic_write(info_path, yaml.safe_dump(info, sort_keys=False))
-        finish('running')
-        from .wandb_tracking import tracking
-        with tracking(run, model):
-            try:
-                yield model, options
-            except BaseException as exc:
-                finish('interrupted' if isinstance(exc, KeyboardInterrupt) else 'failed')
-                raise
+        yield model, options
 
 
 @contextmanager
@@ -239,20 +342,20 @@ def validate_checkpoint(run, part, *, device=None, plots=False, output=None, **o
     best = run / 'weights/best.pt'
     if not best.is_file():
         raise FileNotFoundError(best)
-    dataset = evaluation_dataset(data, part) if output is not None else nullcontext(data)
-    if output is None and options.get('save_txt'):  # YOLO dopisuje detekcje do istniejących plików etykiet.
-        output = Path(mkdtemp(prefix=f'{part}_', dir=run))
-    output = Path(output) if output is not None else run / f'ocena_{part}'
-    with dataset as evaluation:
+    output = Path(output) if output is not None else run / f'ocena_{part}_{uuid4().hex}'
+    if output.is_dir() and any(output.iterdir()):
+        raise FileExistsError(f'{output}: wybierz pusty katalog oceny.')
+    with evaluation_dataset(data, part) as evaluation:
         metrics = YOLO(str(best)).val(data=str(evaluation), split=part, device=device,
                                       project=str(output.parent), name=output.name, exist_ok=True, plots=plots, **options)
     values = {key: float(metrics.results_dict[key]) for key in metrics.keys}
     atomic_write(output / 'metrics.yaml', yaml.safe_dump({'checkpoint': best.name, 'metrics': values}))
-    if (run / 'model.yaml').exists() and (run / 'dataset/experiment.yaml').exists():
+    if (run / 'dataset/experiment.yaml').exists() or (run / 'config.yaml').exists():
         from .wandb_tracking import record_evaluation
         identity = detection_identity(run)
         record_evaluation(run, identity.get('dataset_name'), identity.get('dataset_version'), part,
-                          values, identity['dataset_sha256'][part])
+                          values, (identity.get('dataset_sha256') or {}).get(part),
+                          parameters=dict(options, device=device, plots=plots))
     return metrics, output
 
 
