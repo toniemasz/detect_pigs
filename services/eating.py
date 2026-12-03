@@ -197,6 +197,17 @@ def classifier_image(crop, size):
     return ImageOps.pad(rgb, (size, size), method=Image.Resampling.BILINEAR)
 
 
+def case_image(frame, case, *, size, variant, mark_target=False):
+    """Przygotuj pojedynczy wycinek tak samo jak wejście treningu."""
+    if variant in VARIANTS and not mark_target:
+        views = crops(frame, case['pig'], case['feeder'])
+    else:
+        margin = 0 if variant in ('pig_only', 'full_feeder') else float(variant.removeprefix('margin_'))
+        views = crops(frame, case['pig'], case['feeder'], margins=[margin],
+                      include_feeder=variant == 'full_feeder', mark_target=mark_target)
+    return classifier_image(views[variant], size)
+
+
 def case_signature(case, parameters):
     fields = ('recording_id', 'frame_id', 'pig_id', 'source', 'video', 'frame',
               'pig', 'feeder', 'feeder_id', 'image_sha256', 'frame_sha256')
@@ -434,14 +445,8 @@ def prepare_input(manifest, *, size, variant, mark_target=False, train_ids=None,
                         atomic_write(receipt, prior['crop_sha256'][variant])
                 if not receipt.exists():
                     frame = read_frame(case)
-                    if variant in VARIANTS and not mark_target:
-                        views = crops(frame, case['pig'], case['feeder'])
-                    else:
-                        margin = 0 if variant in ('pig_only', 'full_feeder') else float(variant.removeprefix('margin_'))
-                        views = crops(frame, case['pig'], case['feeder'], margins=[margin],
-                                      include_feeder=variant == 'full_feeder', mark_target=mark_target)
                     buffer = BytesIO()
-                    classifier_image(views[variant], size).save(buffer, format='PNG')
+                    case_image(frame, case, size=size, variant=variant, mark_target=mark_target).save(buffer, format='PNG')
                     write_new(image, buffer.getvalue())
                     atomic_write(receipt, digest(image))
                 checksum = receipt.read_text()
@@ -466,6 +471,7 @@ def prepare_input(manifest, *, size, variant, mark_target=False, train_ids=None,
     identity['counts'] = cases.split.value_counts().to_dict()
     identity['input_sha256'] = hashlib.sha256(json.dumps(
         sorted((p.relative_to(folder).as_posix(), checksum) for p, checksum in expected.items())).encode()).hexdigest()
+    write_new(folder / 'identity.json', json.dumps(identity, sort_keys=True).encode())
     return folder, identity
 
 
@@ -589,3 +595,185 @@ def decisions(scores, threshold):
     labels = np.array(CLASSES)[best]
     labels[rejected] = 'unknown'
     return labels, confidence, rejected
+
+
+def classifier_experiment(export, experiment, variants, mode, source, parameters, *, parent=None, parent_export=None):
+    """Sprawdź pochodzenie trzyklasowego eksportu i zachowaj kartę czytaną przez notebook oceny."""
+    export, experiment = Path(export), Path(experiment)
+    manifest_path = export / 'manifest.json'
+    manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+    recordings = manifest.get('recording_metadata') or read_registry()
+    if manifest.get('purpose') == 'evaluation':
+        raise ValueError('Wybrany zbiór służy wyłącznie do oceny.')
+    verify_export(export, manifest, variants, recordings)
+    lineage, weights = [], {}
+    if mode == 'finetune':
+        previous = json.loads((parent / 'experiment.json').read_text(encoding='utf-8'))
+        previous_path = settings.ROOT / (parent_export or previous['dataset']) / 'manifest.json'
+        if digest(previous_path) != previous['manifest_sha256']:
+            raise ValueError('Zmieniony manifest wcześniejszego treningu.')
+        prior = json.loads(previous_path.read_text(encoding='utf-8'))
+        lineage = [*previous.get('lineage', []), dict(split=prior['split'], recording_metadata=prior.get('recording_metadata') or recordings)]
+        from .datasets import pen_key
+        for ancestor in lineage:
+            for part in ('val', 'test'):
+                used = ancestor['split']['train'] + (ancestor['split']['val'] if part == 'test' else [])
+                pens = {pen_key(i, ancestor['recording_metadata']) for i in used}
+                if any(i in used or pen_key(i, recordings) in pens for i in manifest['split'][part]):
+                    raise ValueError(f'Wcześniejszy model widział dane obecnej części {part}.')
+        weights = {v: digest(parent / v / 'weights/best.pt') for v in variants}
+    checksum = digest(manifest_path)
+    card = dict(dataset=export.relative_to(settings.ROOT).as_posix(), manifest_sha256=checksum, model=source,
+                parameters=parameters, mode=mode, lineage=lineage, parent_weights_sha256=weights,
+                parent=parent.relative_to(settings.ROOT).as_posix() if mode == 'finetune' else None)
+    experiment.mkdir(parents=True, exist_ok=True)
+    path = experiment / 'experiment.json'
+    if mode == 'resume':
+        if json.loads(path.read_text(encoding='utf-8'))['manifest_sha256'] != checksum:
+            raise ValueError('Wznowienie wymaga tego samego zbioru.')
+    else:
+        write_new(path, json.dumps(card, indent=2).encode())
+    return manifest
+
+
+class EatingDataset:
+    def __init__(self, manifest, *, size=224, variant='pig_only', mark_target=False,
+                 classes='binary', train_ids=None, previous=None):
+        self.manifest = Path(manifest)
+        self.name = self.manifest.parent.name
+        self.version = self.manifest.stem
+        self.task = 'eating'
+        self.options = dict(size=size, variant=variant, mark_target=mark_target, classes=classes, train_ids=train_ids)
+        self.previous = previous
+        self.cases = classification_cases(self.manifest, classes)
+        if train_ids is not None:
+            self.cases = self.cases[(self.cases.split != 'train') | self.cases.case_id.isin(train_ids)]
+        self._checksum = digest(self.manifest)
+        self._input = None
+
+    def _prepare(self):
+        if digest(self.manifest) != self._checksum:
+            raise ValueError(f'Zmieniony manifest: {self.manifest}')
+        if self._input is None:
+            self._input = prepare_input(self.manifest, **self.options, previous=self.previous)
+        return self._input
+
+    @property
+    def directory(self):
+        return self._prepare()[0]
+
+    @property
+    def identity(self):
+        return self._prepare()[1]
+
+    def get_labels(self, split):
+        return self.cases[self.cases.split == split].label.tolist()
+
+    def get_images(self, split):
+        rows = self.cases[self.cases.split == split]
+        return [self.directory / split / (str(row.target) if self.options['classes'] == 'binary' else row.label)
+                / (row.case_id + '.png') for row in rows.itertuples()]
+
+    def statistics(self):
+        from .datasets import _statistics
+        frozen = json.loads(self.manifest.read_text(encoding='utf-8'))
+        pens = frozen.get('pens')
+        if pens is None:
+            from .datasets import pen_key
+            records = frozen.get('recording_metadata') or read_registry()
+            pens = {i: pen_key(i, records) for i in self.cases.recording_id.unique()}
+        rows = {}
+        for part in ('train', 'val', 'test', 'total'):
+            frame = self.cases if part == 'total' else self.cases[self.cases.split == part]
+            ids = sorted(frame.recording_id.unique())
+            rows[part] = dict(recordings=len(ids), pens=len({tuple(pens[i]) for i in ids}), images=len(frame),
+                              objects=len(frame), recording_ids=ids, classes=frame.label.value_counts().to_dict())
+        return _statistics(rows)
+
+    def info(self):
+        from .datasets import display_table
+        return display_table(self.statistics())
+
+
+class ExportedEatingDataset(EatingDataset):
+    """Odczyt istniejących eksportów klasyfikacyjnych, także sprzed freeze_cases."""
+
+    def __init__(self, path, variant=None):
+        self.manifest = Path(path)
+        frozen = json.loads(self.manifest.read_text(encoding='utf-8'))
+        self.name = self.manifest.parent.name
+        self.task = 'eating'
+        self.version = frozen.get('dataset_version', frozen.get('source_version'))
+        self._checksum = digest(self.manifest)
+        self.variant = variant or ('pig_only' if 'cases' in frozen else next(iter(frozen['margins'])))
+        if self.variant not in (VARIANTS if 'cases' in frozen else frozen['margins']):
+            raise ValueError(f'Nieznany wariant: {self.variant}')
+        self._folder = self.manifest.parent / self.variant
+        self._frozen = frozen
+        if 'cases' in frozen:
+            self.cases = pd.DataFrame(frozen['cases'])
+            self._paths = [self._folder / row.split / row.label / row.file for row in self.cases.itertuples()]
+        else:
+            self.cases = pd.DataFrame(frozen['samples']).rename(columns={'part': 'split', 'label': 'target'})
+            self.cases['case_id'] = self.cases.frame_id + '_P' + self.cases.pig_id.astype(str)
+            self.cases['label'] = self.cases.target.map({0: 'not_eating', 1: 'eating'})
+            self._paths = [self._folder / row.file for row in self.cases.itertuples()]
+
+    @property
+    def directory(self):
+        if digest(self.manifest) != self._checksum:
+            raise ValueError('Zmieniony manifest eksportu.')
+        if 'cases' in self._frozen:
+            verify_export(self.manifest.parent, self._frozen, [self.variant],
+                          self._frozen.get('recording_metadata') or read_registry())
+        else:
+            for path, row in zip(self._paths, self.cases.itertuples(), strict=True):
+                if row.recording_id not in self._frozen['split'][row.split] or digest(path) != row.crop_sha256[self.variant]:
+                    raise ValueError(f'Niezgodna próbka: {path}')
+        return self._folder
+
+    @property
+    def identity(self):
+        frozen = self._frozen
+        info = dict(task='eating', dataset_name=self.name, dataset_version=self.version, dataset_sha256=self._checksum,
+                    export_path=self.manifest.parent.relative_to(settings.ROOT / 'results').as_posix(),
+                    variant=self.variant, purpose=frozen.get('purpose', 'training'), split=frozen['split'],
+                    counts=self.cases.split.value_counts().to_dict())
+        if frozen.get('frozen'):
+            info.update(frozen=frozen['frozen'], frozen_sha256=frozen['frozen_sha256'], size=frozen['size'])
+        return info
+
+    def get_images(self, split):
+        return [p for p, part in zip(self._paths, self.cases.split, strict=True) if part == split]
+
+
+def subset_cases(dataset, destination, *, train=None, val=None, test=None, train_fraction=1, seed=42):
+    """Zamroź zatwierdzone przypadki z wybranych nagrań, zachowując przypisanie kojców."""
+    from .datasets import sample_training_pens, validate_split
+    frozen = json.loads(dataset.manifest.read_text(encoding='utf-8'))
+    split = frozen['split']
+    if any(ids is not None for ids in (train, val, test)):
+        if train_fraction != 1:
+            raise ValueError('Wybierz ręczny podział albo train_fraction.')
+        selection = {part: list(ids or []) for part, ids in zip(('train', 'val', 'test'), (train, val, test))}
+        if any(set(ids) - set(split[part]) for part, ids in selection.items()):
+            raise ValueError('Przeniesienie nagrań między zamrożonymi częściami wymaga osobnego protokołu.')
+    else:
+        selection = dict(split, train=sample_training_pens(split['train'], frozen['pens'], train_fraction, seed))
+    records = {i: dict(zip(('farm', 'building', 'pen'), pen)) for i, pen in frozen['pens'].items()}
+    purpose = 'training' if selection['train'] else 'evaluation'
+    validate_split(selection, records, purpose=purpose)
+    ids = {i for group in selection.values() for i in group}
+    allowed = set(dataset.cases.case_id)
+    cases = [row for row in frozen['cases'] if row['recording_id'] in ids and row['case_id'] in allowed]
+    derived = dict(frozen, split=selection, cases=cases, purpose=purpose, pens={i: frozen['pens'][i] for i in ids},
+                   parent_manifest=dataset.manifest.relative_to(settings.ROOT / 'results').as_posix(),
+                   parent_sha256=digest(dataset.manifest))
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=destination.parent) as tmp:
+        stage = Path(tmp) / destination.name
+        content = json.dumps(derived, ensure_ascii=False, indent=2).encode()
+        stage.write_bytes(content)
+        classification_cases(stage, dataset.options['classes'])
+        write_new(destination, content)
+    return destination

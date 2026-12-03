@@ -77,6 +77,11 @@ def is_result(value):
         return False
     if path.stem.lower() in {'token', 'tokens', 'credentials', 'secrets', 'secret', 'hf_token', 'api_key'}:
         return False
+    if path.parent.name == 'artifacts':
+        return True
+    if re.fullmatch(r'(?:results|confusion_matrix(?:_normalized)?|(?:Box|Mask|Pose)?[FPR0-9]+_curve|labels(?:_correlogram)?)\.png'
+                    r'|(?:prediction_\d+|(?:train|val)_batch\d+(?:_labels|_pred)?)\.jpg', path.name):
+        return True
     if path.suffix == '.pt':
         return path.parent.name == 'weights' and path.name in {'best.pt', 'last.pt'}
     return path.name in RESULT_FILES or path.suffix in {'.csv', '.json', '.yaml', '.yml'}
@@ -362,6 +367,15 @@ def download_results(experiment=None, *, results_root=None, revision=BRANCH, ove
     sha, remote = remote_files(revision)
     prefix = _result_prefix(experiment) if experiment is not None else 'results/'
     files = {p: r for p, r in remote.items() if p.startswith(prefix) and is_result(p)}
+    cards = {p: item for p, item in files.items() if p.endswith('/result/experiment.json') and '/experiments/' in p}
+    if cards:
+        _download(cards, sha, root, prefix='results/', overwrite=overwrite)
+        for card in cards:
+            manifest = json.loads((root / card.removeprefix('results/')).read_text(encoding='utf-8'))
+            for relative in manifest.get('files', {}):
+                key = card.rsplit('/', 1)[0] + '/' + relative_path(relative)
+                if key in remote:
+                    files[key] = remote[key]
     return _download(files, sha, root, prefix='results/', overwrite=overwrite)
 
 
@@ -431,15 +445,21 @@ def _local_results(run, prefix):
     if not root.is_dir():
         raise ValueError('Podaj katalog wyników.')
     files = {}
+    card = root / 'experiment.json'
+    selected = set()
+    if prefix.startswith('results/experiments/') and card.is_file():
+        selected = set(json.loads(card.read_text(encoding='utf-8')).get('files') or {})
     for path in sorted(root.rglob('*')):
         rel = path.relative_to(root).as_posix()
-        if path.is_file() and not path.is_symlink() and path.resolve() == path and is_result(rel):
+        if path.is_file() and not path.is_symlink() and path.resolve() == path and (is_result(rel) or rel in selected):
             if path.name != 'completed.txt':
                 files[prefix + rel] = path
     info = root / 'model.yaml'
-    if info.is_file():
+    result = root / 'result.json'
+    if info.is_file() or result.is_file():
         import yaml
-        identity = (yaml.safe_load(info.read_text(encoding='utf-8')) or {}).get('data') or {}
+        record = yaml.safe_load(info.read_text(encoding='utf-8')) if info.is_file() else json.loads(result.read_text(encoding='utf-8'))
+        identity = (record or {}).get('data') or {}
         reference = identity.get('frozen') or identity.get('manifest')
         if reference:
             relative = frozen_manifest_path(reference)
@@ -456,7 +476,7 @@ def _local_results(run, prefix):
     return files
 
 
-def upload_results(run, experiment, *, dry_run=True, replace=(), expected_revision=None):
+def upload_results(run, experiment, *, dry_run=True, replace=(), expected_revision=None, overwrite=False):
     """Wyślij wyniki bez obrazów, cache i kopii zbiorów. replace: ścieżki w repozytorium."""
     prefix = _result_prefix(experiment)
     replace = {replace} if isinstance(replace, str) else set(replace)
@@ -464,7 +484,12 @@ def upload_results(run, experiment, *, dry_run=True, replace=(), expected_revisi
     if not local:
         raise FileNotFoundError('Brak wyników do wysłania.')
     sha, remote = remote_files()
-    if any(p.startswith(prefix) and p.endswith('/completed.txt') and
+    if not overwrite and prefix + 'result.json' in remote:
+        raise FileExistsError(f'{experiment}: wynik już istnieje na Hugging Face. Użyj overwrite=True, aby świadomie nadpisać wynik lokalnie i na Hugging Face.')
+    if overwrite:
+        replace = {name for name in local.keys() & remote.keys() if name.startswith(prefix)}
+        expected_revision = sha
+    if not overwrite and any(p.startswith(prefix) and p.endswith('/completed.txt') and
            any(name.startswith(p.removesuffix('completed.txt')) for name in replace)
            for p in remote):
         raise RuntimeError('Zakończony trening: użyj nowej nazwy eksperymentu.')
@@ -492,6 +517,8 @@ def upload_checkpoint(run, experiment, *, completed=False, dry_run=True, expecte
     prefix = _result_prefix(experiment)
     root = Path(run).resolve(strict=True)
     local = _local_results(root, prefix)
+    if not completed:
+        local = {k: v for k, v in local.items() if v.suffix.lower() not in {'.png', '.jpg', '.jpeg'}}
     config = 'args.yaml' if (root / 'args.yaml').exists() else 'model.yaml'
     required = ('weights/best.pt', 'weights/last.pt', 'results.csv', config)
     if any(prefix + name not in local for name in required):
@@ -772,3 +799,109 @@ def verify_remote_sources(paths, data_root, revision=BRANCH):
         remote.update({entry.path: entry for entry in entries})
     return dict(revision=sha, checked=len(local), missing=sorted(local.keys() - remote.keys()),
                 different=[n for n in names if n in remote and not same_file(local[n], remote[n])])
+
+
+def sync_dataset(item):
+    """Opublikuj tylko nowy wpis katalogu i jego obrazy, zachowując wpisy innych autorów."""
+    from tempfile import TemporaryDirectory
+    key = 'metadata/datasets.json'
+    sha, remote = remote_files()
+    with TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        catalog = {}
+        if key in remote:
+            _download({key: remote[key]}, sha, folder)
+            catalog = json.loads((folder / key).read_text(encoding='utf-8'))
+        versions = catalog.setdefault(item['name'], [])
+        if versions and versions[-1] != item:
+            raise FileExistsError(f"Zajęta nazwa zbioru HF: {item['name']}")
+        if not versions:
+            versions.append(item)
+        write_json(folder / key, catalog)
+        local = {key: folder / key}
+        for samples in item['samples'].values():
+            for sample in samples:
+                name = relative_path(sample['image'].replace('\\', '/')).removeprefix('data/')
+                if not is_data(name):
+                    raise ValueError(name)
+                path = ROOT / 'data' / name
+                if digest(path) != sample['image_sha256']:
+                    raise ValueError(f'Zmieniony obraz: {name}')
+                local[name] = path
+        return _publish(local, remote, sha, dry_run=False, replace={key} & remote.keys(),
+                        expected_revision=sha, message=f"Zbiór: {item['name']}")
+
+
+def remote_result_key(name):
+    _, files = remote_files()
+    keys = {p.removeprefix('results/').rsplit('/', 1)[0] for p in files
+            if p.startswith('results/') and Path(p).name in {'model.yaml', 'args.yaml', 'result.json'}}
+    cards = [p.rsplit('/', 1)[0].removeprefix('results/') for p in files
+             if p.startswith('results/experiments/') and p.endswith('/result/experiment.json')
+             and (p.startswith('results/experiments/' + name + '.v') or p == 'results/' + name + '/experiment.json')]
+    matches = sorted(k for k in keys if k == name or Path(k).name == name) or cards
+    if len(matches) != 1:
+        raise ValueError(f'{name}: znalezione wyniki HF: {matches}')
+    return matches[0]
+
+
+def notebook_checkpoints(model, run, mode, every):
+    """Próby ponowienia offline zaczynają się od sprawdzenia właściciela zdalnego runu."""
+    key = run.relative_to(ROOT / 'results').as_posix()
+    publish = None
+
+    def initialize(_trainer):
+        nonlocal publish
+        try:
+            publish = training_writer(run, key, mode, every)
+        except Exception as exc:
+            warnings.warn(f'Checkpoint lokalny. Błąd przygotowania synchronizacji HF: {exc}')
+
+    def upload(trainer, completed=False):
+        nonlocal publish
+        epoch = trainer.epoch + 1
+        if not completed and epoch != 1 and epoch % every:
+            return
+        try:
+            if publish is None:
+                publish = training_writer(run, key, mode, every)
+            publish(run, epoch, completed)
+        except Exception as exc:
+            warnings.warn(f'Checkpoint zapisany lokalnie. Błąd synchronizacji HF: {exc}')
+
+    model.add_callback('on_pretrain_routine_start', initialize)
+    model.add_callback('on_model_save', upload)
+    model.add_callback('on_train_end', lambda trainer: upload(trainer, completed=True))
+
+
+def remote_dataset_version(name, version):
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory() as tmp:
+        folder = Path(tmp)
+        download_missing_data(folder, ['metadata/datasets.json'], BRANCH)
+        versions = json.loads((folder / 'metadata/datasets.json').read_text(encoding='utf-8')).get(name, [])
+        if versions and version is None:
+            return versions[-1]
+        for item in versions:
+            if item['version'] == version:
+                return item
+    raise ValueError(f'Brak zbioru {name} w wersji {version}.')
+
+
+def download_protocol(name):
+    prefix = 'results/' + frozen_manifest_path(f'frozen/eating/{name}/v1.json').rsplit('/', 1)[0] + '/'
+    sha, remote = remote_files()
+    paths = [p for p in remote if p.startswith(prefix) and re.fullmatch(r'v[1-9][0-9]*\.json', p[len(prefix):])]
+    if not paths:
+        raise FileNotFoundError(prefix)
+    path = max(paths, key=lambda p: int(Path(p).stem[1:]))
+    _download({path: remote[path]}, sha, ROOT)
+    manifest = ROOT / path
+    return restore_case_manifest(ROOT, dict(manifest=path.removeprefix('results/'), dataset_sha256=digest(manifest)), sha)
+
+
+def sync_protocol(manifest):
+    key = 'results/' + frozen_manifest_path(manifest.relative_to(ROOT / 'results').as_posix())
+    sha, remote = remote_files()
+    return _publish({key: manifest}, remote, sha, dry_run=False, replace=(), expected_revision=sha,
+                    message=f'Przypadki klasyfikacji: {manifest.parent.name}')

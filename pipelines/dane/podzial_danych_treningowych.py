@@ -86,7 +86,7 @@ def render_split():
 
     from services.datasets import (SPLIT_LABELS, dataset_catalog, load_dataset,
                                    pen_key, recording_lighting, save_dataset, suggest_additions)
-    from services.experiments import dataset_experiments
+    from services.ml import dataset_experiments
     from services.frames import extraction_folder
     from services.recordings import read_registry
 

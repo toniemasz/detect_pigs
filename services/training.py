@@ -128,15 +128,15 @@ def load_resume_model(run, data):
 
 
 def detection_identity(run):
-    from .experiments import detection_data
+    from .ml import detection_data
     identity = detection_data(run)
     identity.pop('recordings', None)
     return identity
 
 
-def _lineage(source, run):
+def _lineage(source, dataset_folder):
     parent = Path(source).resolve().parent.parent
-    current = yaml.safe_load((run / 'dataset/experiment.yaml').read_text(encoding='utf-8'))
+    current = yaml.safe_load((dataset_folder / 'experiment.yaml').read_text(encoding='utf-8'))
     for part in ('val', 'test'):
         check_model_split(parent, current['recordings'][part], current['recording_metadata'], part)
     return training_history(parent)
@@ -210,7 +210,7 @@ def run_session(run, source, mode, parameters, identity, group, *, weights=None,
                         started_at=datetime.now(timezone.utc).isoformat(), git_commit=commit, git_dirty=dirty,
                         platform=platform.platform(), task=identity['task'], data=identity,
                         parameters=parameters, lineage=lineage or [], hf_repo=hf.REPO_ID,
-                        hf_catalog_revision=hf.catalog_revision(settings.DATA, online=bool(checkpoint_every)))
+                        hf_catalog_revision=hf.catalog_revision(settings.DATA))
             atomic_write(info_path, yaml.safe_dump(info, sort_keys=False))
         elapsed = previous.get('training_seconds', 0)
         started = time.monotonic()
@@ -233,7 +233,7 @@ def run_session(run, source, mode, parameters, identity, group, *, weights=None,
 
 
 @contextmanager
-def training_session(run, source, mode, parameters, *, data=None, identity=None, checkpoint_every=0, group=None):
+def training_session(run, source, mode, parameters, *, data=None, identity=None, checkpoint_every=0, group=None, model=None):
     """Przygotuj model i argumenty dla jawnego model.train() w notebooku."""
     from ultralytics import YOLO
 
@@ -246,16 +246,20 @@ def training_session(run, source, mode, parameters, *, data=None, identity=None,
         raise ValueError('Wybierz new, resume lub finetune.')
     if mode == 'resume':
         checkpoint_hash = digest(run / 'weights/last.pt')
-        model = load_resume_model(run, data)
+        if model is None:
+            model = load_resume_model(run, data)
+        else:
+            verify_resume_checkpoint(model, run, data)
         options = dict(resume=True, data=str(data), save_dir=str(run), device=parameters.get('device'))
     else:
         if mode == 'finetune' and (Path(source).suffix != '.pt' or not Path(source).is_file()):
             raise ValueError('Fine-tuning wymaga ścieżki do wcześniejszych wag .pt.')
-        model = YOLO(str(source), task=task)
+        if model is None:
+            model = YOLO(str(source), task=task)
         if model.task != task:
             raise ValueError(f'Model powinien obsługiwać zadanie {task}.')
         options = dict(data=str(data), project=str(run.parent), name=run.name, exist_ok=True, **parameters)
-    lineage = _lineage(source, run) if mode == 'finetune' and task == 'detect' else []
+    lineage = _lineage(source, data.parent) if mode == 'finetune' and task == 'detect' else []
     weights = Path(model.ckpt_path or source)
     config = getattr(model.model, 'yaml', {})
     architecture = config.get('yaml_file') if isinstance(config, dict) else None

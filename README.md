@@ -77,24 +77,21 @@ kontrolną. Po dodaniu lub poprawieniu anotacji zapisz nową wersję zbioru.
 Historyczne `dataset_split` w rejestrze nagrań oraz `configs/split.yaml`
 nie sterują już treningiem. Nie usunięto ich ani dawnych wyników.
 
-W `05_trening_zwykly.ipynb` wybierz `DATASET_NAME`, `DATASET_VERSION` oraz
-nową nazwę treningu `NAME`. Dla porównania jasne/mieszane zachowaj model
-startowy i ustawienia. Wznowienie używa danych zapisanych w eksperymencie.
-`05_pig_train.ipynb` pozostaje osobnym wariantem walidacji krzyżowej po kojcach.
+W notebookach wybierz zbiór po nazwie przez `services.ml.load_dataset()`. Obiekt pamięta wersję z chwili odczytu. Detekcja używa wspólnego YAML, klasyfikacja katalogu `dataset.directory`. `list_datasets()` i `dataset.info()` pokazują liczebności oraz podział danych.
 
-W `06_pig_evaluate.ipynb` wybierz niezależnie `NAME` modelu, `DATASET_NAME`,
-`DATASET_VERSION` i `SPLIT`. Na przykład model `detekcja_01` możesz ocenić na
-`ciemne_test_v1`, wersja 1, `test`, a później zmienić tylko nazwę modelu.
-Ocena odrzuca nakładanie się nagrań lub kojców z treningiem modelu;
-dla testu sprawdza również jego walidację. Notebook 07 wykonuje predykcje
-na zapisanych klatkach zbioru; dawne narzędzie pojedynczego filmu lub zdjęcia
-pozostaje dostępne przez `RUN_SINGLE_INPUT`.
+```python
+from ultralytics import YOLO
+from services.ml import load_dataset, enable_checkpoints, show_results, save_result
 
-Po zapisaniu wyniku pojawi się on na stronie: **Zbiór → Eksperymenty**.
-Widok korzysta z istniejącego rejestru eksperymentów, uwzględnia wersję
-zbioru i wyniku. Nie przepisuje starych metryk na nowy zbiór. Porównanie
-modeli wymaga wykonania nowych ocen na tej samej wersji i części zbioru.
-Notebook `13_experiments.ipynb` ma dodatkowy filtr nazwy zbioru.
+dataset = load_dataset("jasne_v1")
+model = YOLO("yolo26s.pt")
+enable_checkpoints(model, "detekcja_nowa_01", dataset=dataset)
+training = model.train(data=dataset.create_yaml(), epochs=100, imgsz=800, batch=8, seed=42)
+show_results(training)
+result = save_result("detekcja_nowa_01", model=model, dataset=dataset)
+```
+
+Wyniki znajdziesz przez `list_results()`, a wybrane przebiegi porównasz przez `compare_results("resolution_*")`. Historyczne karty eksperymentów pozostają dostępne również w Streamlit. Tworzenie podzbiorów, zapis analiz i wznowienie opisuje [instrukcja treningu](docs/TRAINING.md).
 
 Notebooki paśnika korzystają z tych samych nazwanych zbiorów, ale wymagają
 uzupełnienia etykiet paśnika i zapisania nowej wersji. Przy eating wybierz

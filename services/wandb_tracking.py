@@ -39,7 +39,7 @@ def _private_project(entity, key):
 
 
 def _run_config(folder):
-    from .experiments import detection_data
+    from .ml import detection_data
 
     card_path = folder / 'experiment.json'
     relative = folder.relative_to(settings.ROOT / 'results').as_posix()

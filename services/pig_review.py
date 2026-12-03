@@ -184,8 +184,8 @@ def scan_missing_pigs(dataset_name, dataset_version, cv_name, output, *, confide
         if not (run / 'weights/best.pt').is_file():
             missing.append(run.name)
             continue
-        verify_dataset(run)
-        snapshot = yaml.safe_load((run / 'dataset/experiment.yaml').read_text())
+        data = verify_dataset(run)
+        snapshot = yaml.safe_load((data.parent / 'experiment.yaml').read_text())
         if (snapshot['recordings'] != split or snapshot.get('dataset_name') != dataset_name
                 or snapshot.get('dataset_version') != dataset_version):
             raise ValueError(f'{run.name}: model nie pochodzi z wybranego podziału CV.')

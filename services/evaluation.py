@@ -4,7 +4,8 @@ from pathlib import Path
 
 def evaluated_images(run, part, image_metrics):
     """Odczytaj listę konkretnego splitu i upewnij się, że YOLO oceniło każdą klatkę."""
-    folder = run / 'dataset'
+    from .datasets import detection_folder
+    folder = detection_folder(run)
     listing = folder / f'{part}.txt'
     if listing.is_file():
         images = [folder / line for line in listing.read_text(encoding='utf-8').splitlines()]

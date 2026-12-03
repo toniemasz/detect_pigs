@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 
 from configs import settings
-from services import experiments as ex
+from services import ml as ex
 
 
 @pytest.fixture

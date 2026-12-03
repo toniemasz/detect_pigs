@@ -6,36 +6,64 @@ W katalogu projektu zainstaluj środowisko dla Pythona 3.11–3.13. Opcjonalny d
 python -m pip install -e ".[train,annotate,notebook,wandb]"
 ```
 
-## Wybór treningu
+## Zbiory i wyniki w notebooku
 
-| Zadanie | Notebook | Dane |
-|---|---|---|
-| Detekcja świń | [05_trening_zwykly](../pipelines/detekcja_swin/05_trening_zwykly.ipynb) | Wskazana nazwa i wersja zbioru. |
-| CV świń | [05_pig_train](../pipelines/detekcja_swin/05_pig_train.ipynb) | Rotacja całych kojców z train i val. Każdy fold ma osobny run. |
-| Detekcja paśników | [09_feeder_train](../pipelines/detekcja_pasnikow/09_feeder_train.ipynb) | Nagrania z oznaczeniami paśnika w zamrożonej wersji. Tabela pokazuje ich pokrycie. |
-| Klasyfikacja jedzenia | [03_eating_train](../pipelines/kontakt_i_jedzenie/03_eating_train.ipynb) | Eksport z notebooka 02. Każdy wariant ma własne wagi i historię. |
-| Krzywa uczenia | [learning_curve](../pipelines/detekcja_swin/learning_curve.ipynb) | Kolejne wielkości części treningowej tego samego eksperymentu. |
+Importuj `list_datasets`, `load_dataset`, `new_dataset`, `enable_checkpoints`, `save_result`, `load_result`, `list_results`, `compare_results` i `show_results` z `services.ml`.
 
-Ustawienia modelu i urządzenia znajdują się na początku notebooka. Podział nagrań i nową wersję etykiet zapisujesz na stronie `pipelines/dane/podzial_danych_treningowych.py`. Samo przygotowanie zbioru świń można uruchomić poleceniem `python -m pipelines.dane.prepare_dataset nowy_trening --dataset jasne_v1 --version 1`.
+| Operacja | Wywołanie |
+|---|---|
+| Katalog i statystyki | `list_datasets()`, `dataset.info()` |
+| Detekcja świń lub paśników | `load_dataset("jasne_v1")`, `load_dataset("jasne_v1", task="feeder")` |
+| Zamrożony zbiór klasyfikacji | `load_dataset("pilot", size=224, variant="pig_only")` |
+| Wejście modelu | `dataset.create_yaml()` dla detekcji, `str(dataset.directory)` dla klasyfikacji |
+| Obrazy oraz odpowiadające im etykiety | `dataset.get_images("val")`, `dataset.get_labels("val")` |
 
-| MODE | Wagi | Tożsamość eksperymentu |
-|---|---|---|
-| `new` | Model startowy wskazany w notebooku | Nowy katalog i ID W&B. |
-| `resume` | `weights/last.pt` ze stanem optymalizatora i numerem epoki | Ten sam katalog, zbiór i ID. Konfiguracja uczenia pochodzi z checkpointu. |
-| `finetune` | Lokalne wagi wcześniejszego treningu. Dla detekcji podaj ścieżkę do wag eksperymentu z zapisanym podziałem. Dla klasyfikacji ustaw `PARENT`. | Nowy katalog i ID. Sprawdzana jest rozłączność danych oceny z danymi modeli źródłowych. |
+```python
+small = new_dataset("jasne_polowa", base="jasne_v1", train_fraction=0.5, seed=42)
+manual = new_dataset("reczny_01", train=["rec_0001"], val=["rec_0013"], test=["rec_0019"])
+```
 
-W CV `MODE = None` automatycznie wybiera nowy trening lub wznowienie dla każdego foldu. Można też wskazać tryb jawnie. Dla zakończonych wag, z których YOLO usunęło optymalizator, kolejnym treningiem jest `finetune`.
+Udział treningowy odnosi się do liczby całych kojców. Ich liczebności mogą się różnić. Walidacja i test zbioru bazowego zachowują wszystkie przypadki. Dla detekcji etykiety mają postać tekstów YOLO w kolejności obrazów. Dla klasyfikacji są to nazwy klas. Tabele liczą obrazy klasyfikacyjne jako pojedyncze wycinki świń.
+
+```python
+from ultralytics import YOLO
+from services.ml import *
+
+dataset = load_dataset("jasne_v1")
+parameters = dict(epochs=100, imgsz=800, batch=8, seed=42)
+model = YOLO("yolo26s.pt")
+enable_checkpoints(model, "rozdzielczosc_800", every=5, dataset=dataset)
+training = model.train(data=dataset.create_yaml(), **parameters)
+show_results(training)
+result = save_result("rozdzielczosc_800", model=model, dataset=dataset)
+```
+
+`result.info()` pokazuje konfigurację i pochodzenie. `result.parameters()` i `result.metrics()` zwracają słowniki. `result.plot()` pokazuje historię i zapisane wykresy. Możesz zapisać osobno pomiary, predykcje, tabelę lub pliki.
+
+```python
+result = load_result("rozdzielczosc_800")
+dataset = result.load_dataset()
+model = result.load_model()
+metrics = model.val(data=dataset.create_yaml(), split="val")
+save_result("walidacja_01", parent=result, dataset=dataset, split="val", metrics=metrics)
+predictions = model.predict(source=dataset.get_images("val"), conf=0.25)
+save_result("predykcja_01", parent=result, dataset=dataset, split="val", predictions=predictions)
+# save_result("analiza_01", table=ramka_danych, files=[sciezka_filmu])
+```
+
+Przy ocenie na osobnym zbiorze wywołaj `result.check_split(dataset, "test")`. Sprawdza nagrania i kojce widziane przez model. Do wyboru wariantu służy walidacja. Wagi rodzica są współdzielone przez kolejne oceny. Przy powtarzających się krótkich nazwach podaj ścieżkę względem `results/`.
 
 ## Checkpointy i drugi komputer
 
-`HF_EVERY = 0` oznacza trening lokalny. Wartość dodatnia, np. `5`, włącza publikację po pierwszej epoce, co pięć epok oraz po końcowej walidacji. Wymaga dostępu do prywatnego datasetu `toniemasz/pig_detect` i uprawnień zapisu wyników. Wagi obu klasyfikatorów trafiają do oddzielnych katalogów wariantów. Wspólny `experiment.json` opisuje ich pochodzenie. Program sprawdza wersję zdalnego katalogu przed zapisem. Znacznik `completed.txt` powstaje w tym samym commicie co wyniki końcowe.
+`every=5` włącza wysyłkę po pierwszej epoce, co pięć epok i po ukończeniu. `every=0` wyłącza wysyłki podczas treningu. Jawny `save_result()` i zapis nowego zbioru podejmują próbę synchronizacji. Błąd połączenia jest raportowany przy zachowanym zapisie lokalnym. Zdalny zapis wymaga uprawnień do repozytorium HF.
 
-1. Na drugim komputerze lub w Colabie przygotuj środowisko projektu. Dla detekcji pobierz klatki i katalog wersji, np. `hf.download_data(revision="SHA_DANYCH")` po `from services import huggingface as hf`. Pobieranie sprawdza rozmiary i sumy plików. Identyczne pliki zostają pominięte.
-2. Dla historycznej klasyfikacji bez referencji do zamrożonych przypadków udostępnij ten sam eksport z manifestem i wycinkami. Ustaw lokalne `DATASET`. Checkpoint HF zawiera wyniki treningu. Wycinki są częścią osobnego eksportu.
-3. Wybierz tę samą nazwę treningu, `MODE = 'resume'` i dodatnie `HF_EVERY`. Przy braku lokalnego katalogu notebook odtwarza checkpoint z konkretnej rewizji. Detekcja ponownie buduje obrazy i etykiety z zapisanej wersji oraz porównuje listy i sumy. Przy istniejącym katalogu używany jest lokalny checkpoint.
-4. Jeśli chcesz kontynuować lokalnie bez dalszych wysyłek, wywołaj najpierw `restore_training(RUN)` z `services.training` w pustym miejscu docelowym, potem ustaw `HF_EVERY = 0`. W Colabie zadbaj o zachowanie lokalnego katalogu wyników przed utratą runtime.
+```python
+result = load_result("rozdzielczosc_800")
+model = result.load_model("last")
+model.train(resume=True)
+```
 
-Historia sprzed tej zmiany może nie zawierać wspólnego manifestu klasyfikacji lub snapshotu odtwarzalnego z zamrożonych danych. Taki przebieg można nadal otworzyć w oryginalnym środowisku, zaimportować jego metryki lub użyć zachowanych wag.
+Do wznowienia potrzebny jest checkpoint ze stanem optymalizatora i numerem epoki. Przy odczycie wyników historycznych dostępne informacje zależą od zachowanych plików. Historyczny eksport bez manifestu źródłowego wymaga dostępu do jego oryginalnego katalogu.
 
 ## Prywatny projekt Weights & Biases
 
@@ -66,10 +94,9 @@ Dokumentacja dostawcy obejmuje konfigurację runów, wznawianie i śledzenie eks
 ## Nowy eksperyment klasyfikacji
 
 1. Otwórz `pipelines/kontakt_i_jedzenie/otoczenie.ipynb`. Na początku ustaw np. `MODEL = 'yolo26n-cls.pt'`, `MARGINS = [0, 0.25, 0.5, 1.0]`, `EPOCHS = 60` i `IMGSZ = 224`. Ustaw `HF_EVERY = 5`, jeśli checkpointy mają trafiać na HF.
-2. Pierwsze uruchomienie tworzy `results/frozen/eating/pilot/v1.json` z zatwierdzonych decyzji sesji. Następne uruchomienia czytają tę wersję. `SOURCE_VERSION` wskazuje wersję detekcji, a `DATASET_VERSION` wersję decyzji klasyfikacyjnych. W pilotażu walidację stanowi cały kojec nagrania `rec_0002` z puli treningowej detekcji. Ustawienie `validation_recording=None` w `freeze_cases` zachowuje oryginalny podział. Osobny protokół lub fold zapisuj pod osobną nazwą katalogu manifestu.
-3. Komórka treningu przygotowuje wybrane reprezentacje, pomija ukończone warianty i wznawia warianty z checkpointem. Własny wariant dopisz do słownika `variants`. Do funkcji `prepare_input` przekaż rozmiar i wariant, np. `variant='margin_0.25', mark_target=True`. Każdy przebieg ma UUID zapisany w `model.yaml`. Ścieżka z nazwą wariantu i skrótem konfiguracji pozwala odnaleźć go po restarcie.
-4. Komórka oceny czyta `weights/best.pt`. W notebooku 13 wpisz ścieżki raportów do `EVALUATIONS`, aby porównać oceny. `precision` i `recall` w nowych raportach klasyfikacji są średnimi po klasach. Macierz binarna ma kolejność `not_eating`, `eating`. W eksporcie trzyklasowym kolejność folderów YOLO to `eating`, `not_eating`, `unknown`.
-5. Po dodatkowych oznaczeniach zapisz decyzje w dotychczasowym edytorze. Jeśli dodano także nagrania lub klatki, zapisz nową wersję źródłową na stronie podziału i ustaw `SOURCE_VERSION`. Zwiększ `DATASET_VERSION` i uruchom przygotowanie oraz trening. Wersja zawiera zatwierdzone przypadki wybranych klatek. Brak decyzji wyklucza przypadek, a `unknown` pozostaje dostępne do badania trzyklasowego.
+2. `load_dataset("pilot")` wybiera zapisany protokół z katalogu zamrożonych przypadków. Aby zebrać nową wersję badań pod osobną nazwą, użyj `new_dataset("pilot_nowy", task="eating", base="jasne_v1", review=REVIEW, validation_recording="rec_0002")`. Parametr `validation_recording` przenosi cały kojec do walidacji.
+3. Dla każdej reprezentacji podaj rozmiar i wariant w `load_dataset`, np. `size=224, variant="margin_0.25", mark_target=True`. Funkcja `prepare_input` w usłudze klasyfikacji obsługuje wspólny cache. Warianty mają osobne katalogi, konfiguracje i UUID.
+4. Metryki binarne odnoszą się do klas `not_eating`, `eating`. Eksport trzyklasowy udostępnia foldery `eating`, `not_eating`, `unknown`. Samodzielne oceny i wybór progów pozostają w notebookach badawczych.
 
 Na drugim komputerze podaj względną ścieżkę runu z HF, np. skopiowaną z katalogu wyników. Przywracanie wymaga przerwanego checkpointu.
 
@@ -84,3 +111,7 @@ restore_training(run)
 Dla nowej reprezentacji klasyfikacyjnej funkcja pobiera manifest i brakujące dostępne klatki, odtwarza wejście, a następnie sprawdza jego sumę. Uruchom notebook z tą samą wersją i konfiguracją. Dla sekwencji potrzebne są także oryginalne filmy, ekstrakcje i detektor o zapisanej sumie. Uruchom przygotowanie sekwencji, a następnie trening z tym samym trybem ResNet. Brak źródła lub inna suma uniemożliwia potwierdzenie zgodności. Dostępność wskazanych plików na HF sprawdza odczyt `hf.verify_remote_sources(paths, ROOT / 'data')`.
 
 Aby dosłać ukończony lokalnie run, wywołaj `hf.upload_checkpoint(run, run_relative_path, completed=True)` i sprawdź podgląd. Do zapisu użyj `dry_run=False` oraz `expected_revision` z podglądu. Znacznik zakończenia chroni checkpoint. Późniejsze, niezależne oceny można dosłać przez `hf.upload_results`. Metryki W&B można ponownie wysłać poleceniem `python -m services.wandb_tracking ŚCIEŻKA_RUNU`.
+
+Ponowny zapis istniejącego wyniku wymaga jawnego `save_result(..., overwrite=True)`. Domyślne `overwrite=False` zgłasza `FileExistsError`. Jawne nadpisanie zastępuje lokalny zapis i pozwala aktualizować jego pliki na Hugging Face. Poprzedni lokalny katalog analizy zostaje zachowany jako ukryta kopia. Błąd synchronizacji pozostawia nowy zapis lokalnie.
+
+Zarządzanie wynikami i odczyt historycznych kart znajdują się w `services/ml.py`. Funkcje pomocnicze używane przez Streamlit i starsze raporty są dostępne z tego samego modułu.

@@ -76,7 +76,8 @@ def capture_samples(ids):
     return captured
 
 
-def save_dataset(name, split, targets, *, lighting='all', purpose='training', expected_version=0):
+def save_dataset(name, split, targets, *, lighting='all', purpose='training', expected_version=0,
+                 source=None, task=None, sync_after=True):
     """Każdy zapis tworzy niezmienną wersję; poprzednie pozostają w katalogu."""
     from datetime import datetime, timezone
     from filelock import FileLock
@@ -102,7 +103,17 @@ def save_dataset(name, split, targets, *, lighting='all', purpose='training', ex
     ids = [ident for group in split.values() for ident in group]
     if lighting != 'all' and any(recording_lighting(records[i]) != lighting for i in ids):
         raise ValueError('Wybrane nagrania nie pasują do oświetlenia zbioru. Popraw opis w metadanych lub wybór nagrań.')
-    samples = capture_samples(ids)
+    samples = {i: source['samples'][i] for i in ids} if source else capture_samples(ids)
+    if task is not None:
+        hashes = {}
+        label = 'feeder_label' if task == 'feeder' else 'pig_label'
+        for part, group in split.items():
+            for ident in group:
+                if not any(s.get(label) is not None for s in samples[ident]):
+                    raise ValueError(f'{ident}: brak zatwierdzonych próbek dla {task}.')
+                for sample in samples[ident]:
+                    if hashes.setdefault(sample['image_sha256'], part) != part:
+                        raise ValueError(f"{ident}: identyczny obraz występuje w różnych częściach.")
     path = settings.DATA / 'metadata/datasets.json'
     path.parent.mkdir(parents=True, exist_ok=True)
     with FileLock(path.with_suffix('.lock')):
@@ -127,13 +138,21 @@ def save_dataset(name, split, targets, *, lighting='all', purpose='training', ex
         item = dict(schema_version=1, name=name, version=len(versions) + 1, created_at=datetime.now(timezone.utc).isoformat(),
                     purpose=purpose, lighting=lighting, targets=targets, recordings=split, samples=samples,
                     recording_metadata={i: records[i] for i in ids})
+        if source:
+            item['recording_metadata'] = {i: source['recording_metadata'][i] for i in ids}
+            validate_split(split, item['recording_metadata'], purpose=purpose)
+            if leakage_warnings(split, item['recording_metadata']):
+                raise ValueError('Kojec źródłowy występuje w kilku częściach.')
+        if task:
+            item['task'] = task
         if path.exists():
             backup = settings.DATA / 'backups' / f'datasets_{datetime.now(timezone.utc):%Y%m%dT%H%M%S%fZ}.json'
             backup.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(path, backup)
         catalog.setdefault(name, []).append(item)
         atomic_write(path, json.dumps(catalog, ensure_ascii=False, indent=2) + '\n')
-        auto_sync()
+        if sync_after:
+            auto_sync()
     return item
 
 
@@ -481,10 +500,18 @@ def selected_dataset(dataset_name, dataset_version, part, *, feeder=False):
         yield run
 
 
+def detection_folder(run):
+    folder = Path(run) / 'dataset'
+    if folder.is_dir() or not (Path(run) / 'checkpoint_config.json').is_file():
+        return folder
+    from .ml import Result
+    return Result(run).load_dataset().create_yaml().parent
+
+
 def training_history(run):
     """Podziały widziane przez model i jego przodków podczas fine-tuningu."""
     run = Path(run)
-    path = run / 'dataset/experiment.yaml'
+    path = detection_folder(run) / 'experiment.yaml'
     if path.is_file():
         snapshot = yaml.safe_load(path.read_text(encoding='utf-8'))
         split = snapshot['recordings']
@@ -520,7 +547,7 @@ def verify_dataset(run):
     run = Path(run).resolve()
     if (run / 'config.yaml').is_file():
         return verify_legacy_dataset(run)
-    folder = run / 'dataset'
+    folder = detection_folder(run)
     snapshot = yaml.safe_load((folder / 'experiment.yaml').read_text(encoding='utf-8'))
     split = validate_split(snapshot['recordings'], snapshot.get('recording_metadata') or read_registry(),
                            purpose=snapshot.get('purpose', 'training'))
@@ -585,3 +612,212 @@ def detection_subset(run, dataset, split, images, *, feeder=False):
     snapshot = yaml.safe_load(path.read_text(encoding='utf-8'))
     snapshot['subset'] = True
     atomic_write(path, yaml.safe_dump(snapshot, sort_keys=False))
+
+
+class Dataset:
+    """Widok jednej zapisanej wersji i konkretnego podziału danych."""
+
+    def __init__(self, item, task=None, split=None, train_images=None):
+        self._item = item
+        self.name = item['name']
+        self.version = item['version']
+        self.task = task or item.get('task', 'pig')
+        if self.task not in ('pig', 'feeder'):
+            raise ValueError(self.task)
+        self.label = self.task + '_label'
+        self.split = {part: [i for i in ids if self.task != 'feeder' or
+                             any(s.get(self.label) is not None for s in item['samples'][i])]
+                      for part, ids in (split or item['recordings']).items()}
+        self.train_images = train_images
+        self._selected = set(train_images) if train_images is not None else None
+        self.identity = dict(task=self.task, **dataset_reference(item), split=self.split,
+                             purpose=item['purpose'], dataset_sha256={
+                                 part: sample_digest([(s['image'], s['image_sha256'],
+                                                       hashlib.sha256(s[self.label].encode()).hexdigest())
+                                                      for _, s in self._rows(part)]) for part in self.split})
+        if item.get('historical_run'):
+            self.identity['historical_run'] = item['historical_run']
+        if train_images is not None:
+            self.identity['train_images'] = sorted(train_images)
+            if len(train_images) != len(self._selected) or set(self.get_names('train')) != self._selected:
+                raise ValueError('Nieznane klatki w podzbiorze treningowym.')
+
+    def _rows(self, part):
+        for ident in self.split[part]:
+            for sample in self._item['samples'][ident]:
+                if sample.get(self.label) is not None and (part != 'train' or self._selected is None or
+                        Path(sample['image'].replace('\\', '/')).name in self._selected):
+                    yield ident, sample
+
+    @property
+    def snapshot(self):
+        from copy import deepcopy
+        return deepcopy(self._item)
+
+    def get_names(self, split):
+        return [Path(s['image'].replace('\\', '/')).name for _, s in self._rows(split)]
+
+    def get_images(self, split):
+        from .huggingface import download_missing_data, BRANCH
+        paths = [settings.ROOT / s['image'].replace('\\', '/') for _, s in self._rows(split)]
+        download_missing_data(settings.DATA, [p.relative_to(settings.DATA).as_posix() for p in paths
+                                              if p.is_relative_to(settings.DATA)], BRANCH)
+        for path, (_, sample) in zip(paths, self._rows(split), strict=True):
+            if digest(path) != sample['image_sha256']:
+                raise ValueError(f'Obraz różni się od wersji zbioru: {path}')
+        return paths
+
+    def get_labels(self, split):
+        return [s[self.label] for _, s in self._rows(split)]
+
+    def statistics(self):
+        rows = {}
+        for part in [*self.split, 'total']:
+            parts = self.split if part == 'total' else [part]
+            samples = [(i, s) for p in parts for i, s in self._rows(p)]
+            ids = sorted({i for p in parts for i in self.split[p]})
+            if self._selected is not None:
+                ids = sorted({i for i, _ in samples})
+            objects = sum(len(s[self.label].strip().splitlines()) for _, s in samples)
+            rows[part] = dict(recordings=len(ids), pens=len({pen_key(i, self._item['recording_metadata']) for i in ids}),
+                              images=len(samples), objects=objects, recording_ids=ids)
+        return _statistics(rows)
+
+    def info(self):
+        return display_table(self.statistics())
+
+    def folds(self):
+        return {k: self.subset(split=v) for k, v in cross_validation_splits(self.name, self.version).items()}
+
+    def subset(self, *, split=None, train_images=None):
+        return Dataset(self._item, self.task, split or self.split, train_images)
+
+    def create_yaml(self):
+        from filelock import FileLock
+        if self._item.get('historical_run') and self.split == self._item['recordings'] and self._selected is None:
+            return verify_dataset(settings.ROOT / 'results' / self._item['historical_run'])
+        key = hashlib.sha256(json.dumps(self.identity, sort_keys=True).encode()).hexdigest()
+        root = settings.ROOT / 'results/cache/detection'
+        root.mkdir(parents=True, exist_ok=True)
+        run = root / key
+        with FileLock(root / (key + '.lock')):
+            if not run.exists() or any(not p.is_file() for p in (run / 'dataset/images').glob('*/*')):
+                for part in self.split:
+                    self.get_images(part)
+            if not run.exists():
+                item = dict(self._item, samples=dict(self._item['samples']))
+                split = dict(self.split)
+                if self._selected is not None:
+                    for ident in split['train']:
+                        item['samples'][ident] = [s for i, s in self._rows('train') if i == ident]
+                    split['train'] = [i for i in split['train'] if item['samples'][i]]
+                validate_split(split, item['recording_metadata'], purpose=item['purpose'])
+                conflicts = leakage_warnings(split, item['recording_metadata'])
+                if conflicts:
+                    raise ValueError(conflicts[0])
+                with TemporaryDirectory(dir=root) as tmp:
+                    stage = Path(tmp) / 'prepared'
+                    data = write_detection_dataset(stage, item, split, feeder=self.task == 'feeder', purpose=item['purpose'])
+                    config = dataset_config(run / 'dataset', split, 'feeder' if self.task == 'feeder' else settings.CLASS_NAME)
+                    atomic_write(data, yaml.safe_dump(config, sort_keys=False))
+                    from .io import write_json
+                    write_json(stage / 'identity.json', self.identity)
+                    stage.rename(run)
+            snapshot = yaml.safe_load((run / 'dataset/experiment.yaml').read_text(encoding='utf-8'))
+            for part, ids in self.split.items():
+                if not ids:
+                    continue
+                rows = [(f'./images/{part}/' + Path(sample['image'].replace(chr(92), '/')).name,
+                         sample['image_sha256'], hashlib.sha256(sample[self.label].encode()).hexdigest())
+                        for _, sample in self._rows(part)]
+                if sample_digest(rows) != snapshot['samples_sha256'].get(part):
+                    raise ValueError(f'Cache nie odpowiada zamrożonym próbkom części {part}.')
+            return verify_dataset(run)
+
+
+def historical_dataset(run, *, split=None, train_images=None):
+    """Odczytaj sprawdzone klatki i etykiety, gdy trening poprzedza katalog wersji."""
+    import warnings
+    run = Path(run)
+    verify_dataset(run)
+    folder = run / 'dataset'
+    snapshot_path = folder / 'experiment.yaml'
+    snapshot = yaml.safe_load((snapshot_path if snapshot_path.exists() else run / 'config.yaml').read_text(encoding='utf-8'))
+    recordings = snapshot['recordings'] if snapshot_path.exists() else snapshot['split']
+    task = snapshot.get('class_name', 'pig')
+    records = snapshot.get('recording_metadata') if snapshot_path.exists() else snapshot.get('recordings')
+    if not records:
+        warnings.warn('Historyczny podział nie zawiera metadanych kojców. Statystyki korzystają z lokalnego rejestru.')
+        records = read_registry()
+    samples = {i: [] for ids in recordings.values() for i in ids}
+    for part in recordings:
+        listing = folder / f'{part}.txt'
+        images = ([folder / line for line in listing.read_text(encoding='utf-8').splitlines()] if listing.is_file()
+                  else sorted((folder / 'images' / part).glob('*.jpg')))
+        for image in images:
+            label = folder / 'labels' / part / image.with_suffix('.txt').name
+            samples[image.stem.split('_F')[0]].append(dict(image=image.relative_to(settings.ROOT).as_posix(),
+                    image_sha256=digest(image), **{task + '_label': label.read_text(encoding='utf-8')}))
+    item = dict(name=run.name, version=None, purpose=snapshot.get('purpose', 'training'), recordings=recordings,
+                recording_metadata=records, samples=samples, historical_run=run.relative_to(settings.ROOT / 'results').as_posix())
+    return Dataset(item, task, split, train_images)
+
+
+def _statistics(rows):
+    import pandas as pd
+    frame = pd.DataFrame.from_dict(rows, orient='index')
+    frame['objects_per_image'] = frame.objects.div(frame.images.replace(0, float('nan'))).fillna(0)
+    frame['percent'] = 100 * frame.images / max(1, frame.at['total', 'images'])
+    return frame
+
+
+def display_table(frame):
+    from IPython.display import display
+    display(frame)
+    return frame
+
+
+def sample_training_pens(ids, pens, fraction, seed):
+    import random
+    if not 0 < fraction <= 1:
+        raise ValueError('train_fraction musi należeć do (0, 1].')
+    groups = sorted({tuple(pens[i]) for i in ids})
+    selected = set(random.Random(seed).sample(groups, max(1, round(len(groups) * fraction)))) if groups else set()
+    return [i for i in ids if tuple(pens[i]) in selected]
+
+
+def create_named_dataset(name, *, train=None, val=None, test=None, base=None, train_fraction=1, seed=42, task=None):
+    import warnings
+    from . import huggingface as hf
+    source = None
+    if base is not None:
+        if any(group is not None for group in (train, val, test)) or not 0 < train_fraction <= 1:
+            raise ValueError('Podaj base i udział treningowy z zakresu (0, 1].')
+        parent = base if isinstance(base, Dataset) else Dataset(load_dataset(base), task)
+        source = parent._item
+        if parent.train_images is not None:
+            samples = dict(source['samples'])
+            for i in parent.split['train']:
+                samples[i] = [s for ident, s in parent._rows('train') if i == ident]
+            source = dict(source, samples=samples)
+        task = task or parent.task
+        pens = {i: pen_key(i, source['recording_metadata']) for i in parent.split['train']}
+        train = sample_training_pens(parent.split['train'], pens, train_fraction, seed)
+        val, test = parent.split['val'], parent.split['test']
+    elif train_fraction != 1:
+        raise ValueError('train_fraction wymaga base.')
+    split = dict(train=list(train or []), val=list(val or []), test=list(test or []))
+    purpose = 'training' if split['train'] else 'evaluation'
+    total = sum(map(len, split.values()))
+    if not total:
+        raise ValueError('Wybierz nagrania.')
+    targets = {part: round(100 * len(ids) / total) for part, ids in split.items()}
+    targets[max(split, key=lambda part: len(split[part]))] += 100 - sum(targets.values())
+    if task not in (None, 'pig', 'feeder'):
+        raise ValueError(task)
+    item = save_dataset(name, split, targets, source=source, task=task or 'pig', purpose=purpose, sync_after=False)
+    try:
+        hf.sync_dataset(item)
+    except Exception as exc:
+        warnings.warn(f'Zbiór zapisany lokalnie. Błąd synchronizacji HF: {exc}')
+    return Dataset(item, task)
