@@ -6,19 +6,24 @@ Kod wspólny pozostaje w `services/`; dane i wyniki zachowały dotychczasowe śc
 
 ## Mapa
 
+Porównanie detektorów świń: [przygotowanie danych](../pipelines/treningi/00_przygotuj_dane.ipynb),
+[jeden trening](../pipelines/treningi/01_szablon_treningu.ipynb),
+[ocena i porównanie](../pipelines/treningi/02_porownanie_detektorow.ipynb),
+[strojenie zwycięzcy](../pipelines/treningi/03_strojenie_detektora.ipynb).
+Szczegóły konfiguracji i kolejność wyboru opisuje [instrukcja treningu](TRAINING.md#porównanie-detektorów-świń).
+
 | Plik | Zastosowanie |
 |---|---|
-| [anotacje/03_export_ultralytics.py](../pipelines/anotacje/03_export_ultralytics.py) | Panel eksportu nieoznaczonych klatek do Ultralytics. |
-| [anotacje/04_annotate_feeder.py](../pipelines/anotacje/04_annotate_feeder.py) | Ręczne ramki paśników na zdjęciach z oznaczonymi świniami. |
-| [anotacje/04_annotate_pigs.py](../pipelines/anotacje/04_annotate_pigs.py) | Edytor propozycji i ramek świń; przyjmuje także kolejkę z 06_02. |
-| [anotacje/04_import_ultralytics.py](../pipelines/anotacje/04_import_ultralytics.py) | Wspólny panel importu zatwierdzonych oznaczeń. |
-| [anotacje/06_02_pig_annotation_review.ipynb](../pipelines/anotacje/06_02_pig_annotation_review.ipynb) | Przegląd pominiętych anotacji: modele CV, kolejka podejrzanych zdjęć i edytor. |
-| [anotacje/import_dialog.py](../pipelines/anotacje/import_dialog.py) | Obsługa importu i jego raportu dla interfejsów; nie uruchamiaj osobno. |
-| [dane/01_metadata.py](../pipelines/dane/01_metadata.py) | Wykrywanie nagrań, formularz metadanych i przegląd braków. |
-| [dane/02_extract_frames.py](../pipelines/dane/02_extract_frames.py) | Wspólny panel: ekstrakcja, podgląd klatek, eksport i import oznaczeń. |
-| [dane/podzial_danych_treningowych.py](../pipelines/dane/podzial_danych_treningowych.py) | Nazwane wersje zbiorów, kafelki nagrań, cele procentowe i powiązane eksperymenty. |
-| [dane/prepare_dataset.py](../pipelines/dane/prepare_dataset.py) | Przygotowanie nowego katalogu treningu z zapisanej wersji zbioru, bez uruchamiania YOLO. |
-| [dane/roi.py](../pipelines/dane/roi.py) | Moduł selektora ROI używany przez ekstrakcję; nie uruchamiaj osobno. |
+| [anotacje/03_export_ultralytics.py](../pipelines/02%20anotacje/03_export_ultralytics.py) | Panel eksportu nieoznaczonych klatek do Ultralytics. |
+| [anotacje/04_annotate_feeder.py](../pipelines/02%20anotacje/04_annotate_feeder.py) | Ręczne ramki paśników na zdjęciach z oznaczonymi świniami. |
+| [anotacje/04_annotate_pigs.py](../pipelines/02%20anotacje/04_annotate_pigs.py) | Edytor propozycji i ramek świń; przyjmuje także kolejkę z 06_02. |
+| [anotacje/04_import_ultralytics.py](../pipelines/02%20anotacje/04_import_ultralytics.py) | Wspólny panel importu zatwierdzonych oznaczeń. |
+| [anotacje/06_02_pig_annotation_review.ipynb](../pipelines/02%20anotacje/06_02_pig_annotation_review.ipynb) | Przegląd pominiętych anotacji: modele CV, kolejka podejrzanych zdjęć i edytor. |
+| [anotacje/import_dialog.py](../pipelines/02%20anotacje/import_dialog.py) | Obsługa importu i jego raportu dla interfejsów; nie uruchamiaj osobno. |
+| [dane/01_metadata.py](../pipelines/01%20dane/01_metadata.py) | Wykrywanie nagrań, formularz metadanych i przegląd braków. |
+| [dane/02_extract_frames.py](../pipelines/01%20dane/02_extract_frames.py) | Wspólny panel: ekstrakcja, podgląd klatek, eksport i import oznaczeń. |
+| [dane/podzial_danych_treningowych.py](../pipelines/03%20podział%20danych/podzial_danych_treningowych.py) | Nazwane wersje zbiorów, kafelki nagrań, cele procentowe i powiązane eksperymenty. |
+| [dane/roi.py](../pipelines/01%20dane/roi.py) | Moduł selektora ROI używany przez ekstrakcję; nie uruchamiaj osobno. |
 | [detekcja_pasnikow/09_feeder_evaluate.ipynb](../pipelines/detekcja_pasnikow/09_feeder_evaluate.ipynb) | Ocena detektora paśników. |
 | [detekcja_pasnikow/09_feeder_predict.ipynb](../pipelines/detekcja_pasnikow/09_feeder_predict.ipynb) | Predykcja paśników. |
 | [detekcja_pasnikow/09_feeder_train.ipynb](../pipelines/detekcja_pasnikow/09_feeder_train.ipynb) | Trening detektora paśników. |
@@ -30,6 +35,7 @@ Kod wspólny pozostaje w `services/`; dane i wyniki zachowały dotychczasowe śc
 | [detekcja_swin/08_pig_track.ipynb](../pipelines/detekcja_swin/08_pig_track.ipynb) | Śledzenie świń przez ByteTrack. |
 | [detekcja_swin/xai_analysis.ipynb](../pipelines/detekcja_swin/xai_analysis.ipynb) | Analiza konkretnej detekcji: mapy cech, EigenCAM i zasłanianie fragmentów. |
 | [eksperymenty/13_experiments.ipynb](../pipelines/eksperymenty/13_experiments.ipynb) | Przegląd kart, wersji, wyników historycznych i filtr zbioru. |
+| [eksperymenty/podsumowanie_stary_nowy.ipynb](../pipelines/eksperymenty/podsumowanie_stary_nowy.ipynb) | Porównanie starych i nowych detektorów świń i paśników, wspólna walidacja, zdjęcie z każdego nagrania, jasny i ciemny test nowego modelu, zapisany przykład kontaktu oraz klasyfikacja na 998 i 1671 przypadkach. Uruchomienie wykonuje oceny bez treningu i publikowania do HF. |
 | [01_contact.ipynb](../pipelines/kontakt_i_jedzenie/01_contact.ipynb) | Kontakt metodami A/B, predykcja oraz ocena kontaktu; wybór metody na walidacji. |
 | [02_eating_dataset.ipynb](../pipelines/kontakt_i_jedzenie/02_eating_dataset.ipynb) | Przyrostowe przygotowanie przypadków, podgląd i wersjonowany eksport pig_only oraz pig_feeder. |
 | [03_eating_train.ipynb](../pipelines/kontakt_i_jedzenie/03_eating_train.ipynb) | Trening, wznowienie lub nowy eksperyment z wcześniejszych wag. |
@@ -52,7 +58,6 @@ python pipelines/anotacje/03_export_ultralytics.py
 python pipelines/anotacje/04_import_ultralytics.py
 python -m pipelines.anotacje.04_annotate_pigs
 python -m pipelines.anotacje.04_annotate_feeder rec_0002
-python -m pipelines.dane.prepare_dataset nowy_trening --dataset jasne_v1 --version 1
 ```
 
 Pliki Streamlit uruchamiają serwer przy zwykłym Run. W ekstrakcji zachowano

@@ -23,7 +23,6 @@ W tabeli podano aktualne ścieżki względem `pipelines/`. Przeniesienie kodu ni
 | `anotacje/04_import_ultralytics.py`, `anotacje/import_dialog.py` | Pierwszy otwiera wspólny panel. Drugi obsługuje wybór pliku z oznaczeniami, potwierdzenie przeglądu i raport importu. |
 | `anotacje/04_annotate_pigs.py` | Lokalny edytor ramek świń. Człowiek przegląda propozycje detektora, dodaje lub poprawia ramki i zatwierdza wynik. Można zatwierdzić klatkę bez świń. |
 | `anotacje/04_annotate_feeder.py` | Na klatkach z zatwierdzonymi świniami człowiek wskazuje od zera do dwóch stref pobierania pokarmu. Zapis w `feeder/labels/` zachowuje świnie jako klasę 0 i dodaje paśniki jako klasę 1. |
-| `dane/prepare_dataset.py` | Wejście z terminala do przygotowania zbioru YOLO według wybranej nazwy i wersji w `data/metadata/datasets.json`. Podział edytuje strona `dane/podzial_danych_treningowych.py`. |
 | `detekcja_swin/05_trening_zwykly.ipynb` | Trenuje detektor świń na jednym podziale. Zawiera ustawienia modelu, przygotowanie eksperymentu, trening i wznowienie. |
 | `detekcja_swin/05_pig_train.ipynb` | W obecnej konfiguracji przeprowadza walidację krzyżową według kojca. W każdej iteracji pozostawia jeden kojec do walidacji. Osobno rezerwuje `rec_0002` jako test. |
 | `detekcja_swin/06_pig_evaluate.ipynb` | Wczytuje `best.pt`, ocenia wybrany zbiór, pokazuje metryki detekcji i zapisuje zestawienie do `results/training/historia_ocen.csv`. |

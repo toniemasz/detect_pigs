@@ -163,7 +163,7 @@ class PigReview:
 
 
 def scan_missing_pigs(dataset_name, dataset_version, cv_name, output, *, confidence=.5,
-                      device='mps', test_run=None):
+                      device='mps', test_run=None, group=None):
     """Kolejka brakujących ramek: train/val z modeli CV, test z osobnego modelu."""
     import yaml
     from ultralytics.utils.metrics import bbox_ioa
@@ -171,6 +171,7 @@ def scan_missing_pigs(dataset_name, dataset_version, cv_name, output, *, confide
     from .datasets import (TRAINING_DIR, check_evaluation_overlap, cross_validation_splits,
                            load_dataset, verify_dataset)
     from .video import load_pig_model
+    from .ml import _run
 
     output = Path(output)
     if output.exists():
@@ -180,7 +181,11 @@ def scan_missing_pigs(dataset_name, dataset_version, cv_name, output, *, confide
     dataset = load_dataset(dataset_name, dataset_version)
     jobs, missing = [], []
     for fold, split in cross_validation_splits(dataset_name, dataset_version).items():
-        run = TRAINING_DIR / f'{cv_name}_fold_{fold:02d}'
+        name = f'{cv_name}_fold_{fold:02d}'
+        run = _run(name, 'pig', group)
+        legacy = TRAINING_DIR / name
+        if group is not None and not run.exists() and legacy.is_dir():
+            run = legacy
         if not (run / 'weights/best.pt').is_file():
             missing.append(run.name)
             continue

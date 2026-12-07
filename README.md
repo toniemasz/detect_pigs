@@ -8,12 +8,12 @@ Pipeline’y są pogrupowane według zadania. Nazwy notebooków i zapisane w nic
 
 | Chcę… | Otwieram |
 |---|---|
-| Dodać nagrania i opisać metadane | [dane/01_metadata.py](pipelines/dane/01_metadata.py) |
-| Wyciąć klatki lub podejrzeć zdjęcia | [dane/02_extract_frames.py](pipelines/dane/02_extract_frames.py) |
-| Ustawić zbiory treningowy, walidacyjny i testowy | [dane/podzial_danych_treningowych.py](pipelines/dane/podzial_danych_treningowych.py) |
-| Wyeksportować lub zaimportować anotacje | [anotacje/](pipelines/anotacje/) — pliki 03 i 04 |
-| Poprawić ramki świń | [anotacje/04_annotate_pigs.py](pipelines/anotacje/04_annotate_pigs.py) |
-| Znaleźć pominięte oznaczenia przy pomocy CV | [anotacje/06_02_pig_annotation_review.ipynb](pipelines/anotacje/06_02_pig_annotation_review.ipynb) |
+| Dodać nagrania i opisać metadane | [dane/01_metadata.py](pipelines/01_dane/01_metadata.py) |
+| Wyciąć klatki lub podejrzeć zdjęcia | [dane/02_extract_frames.py](pipelines/01_dane/02_extract_frames.py) |
+| Ustawić zbiory treningowy, walidacyjny i testowy | [dane/podzial_danych_treningowych.py](pipelines/03_podział danych/podzial_danych_treningowych.py) |
+| Wyeksportować lub zaimportować anotacje | [anotacje/](pipelines/02_anotacje/) — pliki 03 i 04 |
+| Poprawić ramki świń | [anotacje/04_annotate_pigs.py](pipelines/02_anotacje/04_annotate_pigs.py) |
+| Znaleźć pominięte oznaczenia przy pomocy CV | [anotacje/06_02_pig_annotation_review.ipynb](pipelines/02_anotacje/06_02_pig_annotation_review.ipynb) |
 | Wytrenować detektor świń | [detekcja_swin/05_trening_zwykly.ipynb](pipelines/detekcja_swin/05_trening_zwykly.ipynb) |
 | Uruchomić osobny wariant walidacji krzyżowej | [detekcja_swin/05_pig_train.ipynb](pipelines/detekcja_swin/05_pig_train.ipynb) |
 | Ocenić model lub obejrzeć jego błędy | [detekcja_swin/](pipelines/detekcja_swin/) — notebooki 06 i 06_01 |

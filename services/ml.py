@@ -25,10 +25,36 @@ from .eating import EatingDataset, ExportedEatingDataset
 from .io import digest, write_json
 from .training import training_session
 
-__all__ = ['Dataset', 'Result', 'list_datasets', 'load_dataset', 'new_dataset', 'save_result',
+__all__ = ['Dataset', 'Result', 'list_datasets', 'load_dataset', 'new_dataset', 'prepare_dataset', 'save_result',
            'load_result', 'list_results', 'compare_results', 'enable_checkpoints', 'show_results']
 
 ROOT = settings.ROOT / 'results'
+TRAINING_FOLDERS = {'pig': 'training', 'feeder': 'feeder_detection/training',
+                    'eating': 'eating_classification/training'}
+
+
+def _result_group(group):
+    if group is None:
+        return None
+    value = hf.relative_path(group)
+    if value != str(group) or '/' in value:
+        raise ValueError('Grupa musi być nazwą pojedynczego folderu, bez ścieżki.')
+    return value
+
+
+def _path_group(path):
+    """Grupa ze struktury katalogu; stare metadane W&B odczytuje Result.group."""
+    for folder in (*TRAINING_FOLDERS.values(), 'runs', 'experiments'):
+        base = ROOT / folder
+        if path.is_relative_to(base):
+            parts = path.relative_to(base).parts
+            if folder == 'experiments' and len(parts) == 2 and parts[-1] == 'result':
+                return None
+            if len(parts) == 2:
+                return parts[0]
+            if folder == 'experiments' and len(parts) == 3 and parts[-1] == 'result':
+                return parts[0]
+    return None
 
 
 def _read(path):
@@ -39,29 +65,112 @@ def _read(path):
 
 
 def _protocols():
-    return {folder.name: max(files, key=lambda p: int(p.stem[1:]))
-            for folder in (ROOT / 'frozen/eating').glob('*') if folder.is_dir()
-            if (files := [p for p in folder.glob('v*.json') if p.stem[1:].isdigit()])}
+    protocols = {p.parent.name: p for p in (settings.DATA / 'datasets').glob('**/cases.json')}
+    for folder in (ROOT / 'frozen/eating').glob('*'):
+        files = [p for p in folder.glob('v*.json') if p.stem[1:].isdigit()] if folder.is_dir() else []
+        if files:
+            protocols.setdefault(folder.name, max(files, key=lambda p: int(p.stem[1:])))
+    return protocols
 
 
-def load_dataset(name, *, task=None, **representation):
-    hf.download_missing_data(settings.DATA, ['metadata/datasets.json'], hf.BRANCH)
-    if Path(hf.relative_path(name)).name != name:
-        raise ValueError('Podaj nazwę zbioru bez ścieżki.')
+def prepare_dataset(dataset, *, task=None, name=None, **representation):
+    """Przygotuj raz wejście modelu i sprawdź jego niezmienność przy ponownym użyciu."""
+    if isinstance(dataset, str):
+        dataset = load_dataset(dataset, task=task, **representation)
+    if name is not None and name != dataset.name:
+        raise ValueError('Nowy skład zapisuj przez new_dataset(name, ...).')
+    path = dataset.directory if dataset.task == 'eating' else dataset.create_yaml()
+    folder = path if path.is_dir() else path.parent.parent
+    if isinstance(dataset, Dataset):
+        from .io import write_new
+        definition = dict(item=dataset.snapshot, split=dataset.split, train_images=dataset.train_images, task=dataset.task)
+        if dataset.prepare_splits is not None:
+            definition['prepare_splits'] = list(dataset.prepare_splits)
+        if not (folder / 'definition.json').is_file():
+            write_new(folder / 'definition.json', json.dumps(definition, sort_keys=True).encode())
+    receipt = _read(folder / 'prepared.json')
+    ds.seal_dataset(folder, receipt.get('identity', dataset.identity))
+    return path
+
+
+def load_dataset(name, *, task=None, version=None, identity=None, prepare_splits=None, **representation):
+    """Otwórz zbiór; jawna wersja i tożsamość muszą być potwierdzone bez fallbacku."""
+    if version is not None and (task == 'eating' or representation):
+        raise ValueError('Jawna wersja dotyczy nazwanych zbiorów detekcji.')
+    dataset = _load_dataset(name, task=task, version=version,
+                           metadata_only=prepare_splits is not None or identity is not None or version is not None,
+                           **representation)
+    if version is not None and (not isinstance(dataset, Dataset) or dataset.version != version):
+        raise ValueError(f'Brak zbioru {name} w wersji {version}.')
+    if identity is not None and dataset.identity != identity:
+        raise ValueError('Nie można potwierdzić dokładnej tożsamości zbioru. Start zatrzymany.')
+    if prepare_splits is not None:
+        if not isinstance(dataset, Dataset):
+            raise ValueError('prepare_splits dotyczy detekcji.')
+        dataset = Dataset(dataset.snapshot, dataset.task, dataset.split, dataset.train_images,
+                          prepare_splits=prepare_splits)
+    return dataset
+
+
+def _load_dataset(name, *, task=None, version=None, metadata_only=False, **representation):
+    name = hf.relative_path(name)
+    name = ds.dataset_aliases().get('names', {}).get(name, name)
+    folder = settings.DATA / 'datasets' / name
+    identity = _read(folder / 'identity.json')
+    if identity.get('task') == 'eating' and (folder / 'prepared.json').is_file():
+        ds.restore_dataset_reference(ds.dataset_reference_file(folder))
+        return _dataset_from(identity, prepared=folder)
+    definition = _read(folder / 'definition.json')
+    if definition and not (folder / 'source.json').is_file():
+        if not metadata_only:
+            if not (folder / 'prepared.json').is_file():
+                hf.download_named_dataset(name)
+            ds.restore_dataset_reference(ds.dataset_reference_file(folder))
+        item = dict(definition['item'], name=name)
+        dataset = Dataset(item, task or definition['task'], definition['split'], definition['train_images'],
+                          prepare_splits=definition.get('prepare_splits'))
+        dataset._storage_name = name
+        return dataset
+    if (folder / 'cases.json').is_file():
+        return EatingDataset(folder / 'cases.json', **representation)
     protocols = _protocols()
     if name in protocols and task in (None, 'eating'):
         return EatingDataset(protocols[name], **representation)
-    export = ROOT / 'eating_classification/datasets' / name / 'manifest.json'
+    export = settings.DATA / 'datasets' / name / 'manifest.json'
+    if not export.is_file():
+        export = ROOT / 'eating_classification/datasets' / name / 'manifest.json'
     if export.is_file() and task in (None, 'eating'):
         return ExportedEatingDataset(export, **representation)
     if task == 'eating':
-        manifest = hf.download_protocol(name)
-        return EatingDataset(manifest, **representation)
+        try:
+            folder = hf.download_named_dataset(name)
+        except FileNotFoundError:
+            return EatingDataset(hf.download_protocol(name), **representation)
+        if not any((folder / marker).is_file() for marker in ('cases.json', 'manifest.json', 'identity.json')):
+            raise ValueError(f'{name}: wskaż konkretny zbiór wewnątrz grupy.')
+        return load_dataset(name, task=task, **representation)
     if representation:
         raise ValueError('Parametry reprezentacji dotyczą klasyfikacji.')
+    if version is not None:
+        try:
+            item = ds.load_dataset(name, version)
+        except ValueError:
+            hf.refresh_dataset_catalog()
+            if (folder / 'definition.json').is_file() and not (folder / 'source.json').is_file():
+                return _load_dataset(name, task=task, version=version, metadata_only=True)
+            item = ds.load_dataset(name, version)
+        return Dataset(item, task)
     catalog = ds.dataset_catalog()
     if name not in catalog and name + '_v1' in catalog:
         name += '_v1'
+    if name not in catalog:
+        if metadata_only:
+            hf.refresh_dataset_catalog()
+            if (folder / 'definition.json').is_file():
+                return _load_dataset(name, task=task, version=version, metadata_only=True)
+        else:
+            hf.download_named_dataset(name)
+        catalog = ds.dataset_catalog()
     if name not in catalog:
         try:
             item = hf.remote_dataset_version(name, None)
@@ -90,7 +199,7 @@ def new_dataset(name, *, train=None, val=None, test=None, base=None, train_fract
         return ds.create_named_dataset(name, train=train, val=val, test=test, base=base,
                                        train_fraction=train_fraction, seed=seed, task=task)
     from .eating import freeze_cases, subset_cases
-    path = ROOT / hf.frozen_manifest_path(f'frozen/eating/{name}/v1.json')
+    path = settings.DATA / 'datasets' / name / 'cases.json'
     path.parent.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=path.parent.parent) as tmp:
         stage = Path(tmp) / 'protocol'
@@ -111,32 +220,41 @@ def new_dataset(name, *, train=None, val=None, test=None, base=None, train_fract
             stage.rename(path.parent)
     result = EatingDataset(path, **representation)
     try:
-        hf.sync_protocol(path)
+        hf.sync_named_dataset(path.parent)
     except Exception as exc:
         warnings.warn(f'Zbiór zapisany lokalnie. Błąd synchronizacji HF: {exc}')
     return result
 
 
 def list_datasets():
-    hf.download_missing_data(settings.DATA, ['metadata/datasets.json'], hf.BRANCH)
     datasets = [Dataset(items[-1]) for items in ds.dataset_catalog().values() if items]
     datasets += [EatingDataset(path) for path in _protocols().values()]
-    datasets += [ExportedEatingDataset(p) for p in (ROOT / 'eating_classification/datasets').glob('*/manifest.json')]
+    datasets += [ExportedEatingDataset(p) for p in (settings.DATA / 'datasets').glob('**/manifest.json')]
+    for path in (settings.DATA / 'datasets').glob('**/definition.json'):
+        if (path.parent / 'source.json').is_file():
+            continue
+        definition = _read(path)
+        if definition.get('prepare_splits') is not None:
+            continue
+        item = dict(definition['item'], name=path.parent.relative_to(settings.DATA / 'datasets').as_posix())
+        datasets.append(Dataset(item, definition['task'], definition['split'], definition['train_images']))
     rows = []
     for dataset in datasets:
         stats = dataset.statistics()
-        rows.append(dict(name=dataset.name, task=dataset.task, **stats.loc['total', ['recordings', 'images', 'objects']],
+        rows.append(dict(name=dataset.name, version=dataset.version, task=dataset.task,
+                         **stats.loc['total', ['recordings', 'images', 'objects']],
                          **stats.images.drop('total').to_dict()))
     return display_table(pd.DataFrame(rows))
 
 
-def _dataset_from(identity):
+def _dataset_from(identity, *, prepared=None):
     if identity.get('historical_run'):
         run = ROOT / hf.relative_path(identity['historical_run'])
         return ds.historical_dataset(run, split=identity.get('split'), train_images=identity.get('train_images'))
     if identity.get('export_path'):
-        path = ROOT / hf.relative_path(identity['export_path'])
-        if not path.is_relative_to(ROOT / 'eating_classification/datasets'):
+        value = hf.relative_path(identity['export_path'])
+        path = settings.ROOT / value if value.startswith('data/datasets/') else ROOT / value
+        if not (path.is_relative_to(ROOT / 'eating_classification/datasets') or path.is_relative_to(settings.DATA / 'datasets')):
             raise ValueError(path)
         if not path.exists() and identity.get('frozen'):
             from .eating import export_dataset
@@ -148,13 +266,14 @@ def _dataset_from(identity):
             raise ValueError('Niezgodny eksport klasyfikacji.')
         return dataset
     if identity.get('manifest'):
-        path = ROOT / hf.frozen_manifest_path(identity['manifest'])
+        path = (settings.ROOT / identity['manifest'] if identity['manifest'].startswith('data/datasets/')
+                else ROOT / hf.frozen_manifest_path(identity['manifest']))
         if not path.exists():
-            hf.restore_case_manifest(settings.ROOT, identity, hf.BRANCH)
+            hf.restore_case_manifest(settings.ROOT, identity, hf.BRANCH, sources=prepared is None)
         if digest(path) != identity['dataset_sha256']:
             raise ValueError('Zmieniony manifest klasyfikacji.')
         frozen = json.loads(path.read_text(encoding='utf-8'))
-        if any(not (settings.ROOT / row['source']).is_file() for row in frozen['cases']):
+        if prepared is None and any(not (settings.ROOT / row['source']).is_file() for row in frozen['cases']):
             hf.restore_case_manifest(settings.ROOT, identity, hf.BRANCH)
         if identity.get('sequence_manifest'):
             raise ValueError('Wejście sekwencyjne odtwarza sequence_comparison na podstawie sequence_manifest.')
@@ -162,31 +281,42 @@ def _dataset_from(identity):
         if recipe.pop('version') != 1:
             raise ValueError('Nieznana wersja reprezentacji.')
         dataset = EatingDataset(path, **recipe, train_ids=identity.get('train_ids'))
+        if prepared is not None:
+            dataset._input = (prepared, identity)
         if dataset.identity != identity:
             raise ValueError('Niezgodne wejście klasyfikatora.')
         return dataset
     name = identity.get('dataset_name')
-    if not name or not identity.get('dataset_version'):
-        raise ValueError('W zapisie historycznym brakuje wersji zbioru.')
+    if not name:
+        raise ValueError('W zapisie historycznym brakuje nazwy zbioru.')
     hf.download_missing_data(settings.DATA, ['metadata/datasets.json'], hf.BRANCH)
     try:
-        item = ds.load_dataset(name, identity['dataset_version'])
+        item = ds.load_dataset(name, identity.get('dataset_version'))
     except ValueError:
-        item = hf.remote_dataset_version(name, identity['dataset_version'])
+        hf.download_named_dataset(name)
+        item = ds.load_dataset(name, identity.get('dataset_version'))
     dataset = Dataset(item, identity.get('task'), identity.get('split'), identity.get('train_images'))
     return dataset
 
 
-def _run(name, task):
+def _run(name, task, group=None):
+    group = _result_group(group)
     key = hf.relative_path(name)
     if '/' in key:
         roots = {'training', 'runs', 'feeder_detection', 'eating_classification', 'experiments', 'learning_curves'}
         portable = key.count('/') == 1 and Path(key).name.startswith('portable-')
         if key.split('/')[0] not in roots and not portable:
             raise ValueError(key)
-        return ROOT / key
-    folder = {'pig': 'training', 'feeder': 'feeder_detection/training', 'eating': 'eating_classification/training'}
-    return ROOT / folder.get(task, 'experiments') / key
+        path = ROOT / key
+        if group is not None and task in TRAINING_FOLDERS:
+            for kind, folder in TRAINING_FOLDERS.items():
+                if path.is_relative_to(ROOT / folder) and kind != task:
+                    raise ValueError(f'{key}: katalog nie odpowiada zadaniu datasetu ({task}).')
+        if group is not None and _path_group(path) != group and Result(path).group != group:
+            raise ValueError(f'{key}: ścieżka nie odpowiada grupie {group}.')
+        return path
+    folder = ROOT / TRAINING_FOLDERS.get(task, 'experiments')
+    return folder / group / key if group is not None else folder / key
 
 
 def _input_identity(path):
@@ -201,7 +331,8 @@ def _input_identity(path):
 
 
 def enable_checkpoints(model, name, every=5, *, dataset=None, group=None):
-    """Zachowaj natywne model.train(), obejmując wywołanie wspólnym cyklem życia runu."""
+    """Zapisuj bezpośrednio w katalogu zadania/grupy i zachowaj śledzenie W&B."""
+    group = _result_group(group)
     if type(every) is not int or every < 0:
         raise ValueError('every musi być nieujemną liczbą całkowitą.')
     original = model.train
@@ -218,10 +349,10 @@ def enable_checkpoints(model, name, every=5, *, dataset=None, group=None):
             if not data_arg or not (identity := _input_identity(data_arg)):
                 raise ValueError('Podaj dataset lub przygotowane przez niego wejście w model.train(data=...).')
             selected = _dataset_from(identity)
-        run = _run(name, selected.task)
+        run = _run(name, selected.task, group)
         if run.resolve() != run or not run.is_relative_to(ROOT):
             raise ValueError(f'Nieprawidłowy katalog runu: {run}')
-        data = selected.directory if selected.task == 'eating' else selected.create_yaml()
+        data = prepare_dataset(selected)
         if 'save_dir' in kwargs and Path(kwargs.pop('save_dir')).resolve() != run:
             raise ValueError('save_dir musi odpowiadać nazwie runu.')
         if 'project' in kwargs and Path(kwargs.pop('project')).resolve() != run.parent:
@@ -237,12 +368,16 @@ def enable_checkpoints(model, name, every=5, *, dataset=None, group=None):
             mode = 'finetune'
         parameters = dict(info.get('parameters', {}), **kwargs)
         callbacks = {event: list(items) for event, items in model.callbacks.items()}
+        tracking_group = info.get('group') if resume and info.get('group') is not None else group
         try:
             with training_session(run, info.get('model', source), mode, parameters, model=model, data=data,
-                                  identity=selected.identity, group=group or info.get('group')) as (_, options):
+                                  identity=selected.identity, group=tracking_group) as (_, options):
                 if every:
                     hf.notebook_checkpoints(model, run, mode, every)
-                write_json(run / 'checkpoint_config.json', dict(every=every))
+                checkpoint = _read(run / 'checkpoint_config.json')
+                if not checkpoint:
+                    checkpoint['group'] = group if group is not None else _path_group(run)
+                write_json(run / 'checkpoint_config.json', dict(checkpoint, every=every))
                 return original(*args, **options)
         finally:
             model.callbacks.clear()
@@ -262,6 +397,27 @@ class Result:
     @property
     def identity(self):
         return self.card.get('data') or self.config.get('data') or detection_data(self.path)
+
+    @property
+    def group(self):
+        if 'group' in self.card:
+            return self.card['group']
+        checkpoint = _read(self.path / 'checkpoint_config.json')
+        if 'group' in checkpoint:
+            return checkpoint['group']
+        if self.card.get('parent'):
+            return Result(ROOT / hf.relative_path(self.card['parent'])).group
+        return _path_group(self.path) or self.config.get('group')
+
+    @property
+    def task(self):
+        task = self.identity.get('task') or self.config.get('task')
+        if task in TRAINING_FOLDERS:
+            return task
+        for task, folder in TRAINING_FOLDERS.items():
+            if self.path.is_relative_to(ROOT / folder):
+                return task
+        return self.parameters().get('task')
 
     def parameters(self):
         return self.card.get('parameters') or self.config.get('parameters') or _read(self.path / 'args.yaml')
@@ -290,11 +446,11 @@ class Result:
     def summary(self):
         args = self.parameters()
         kind = self.card.get('type') or ('training' if (self.path / 'weights').is_dir() else 'analysis')
-        summary = dict(name=self.name, kind=kind, task=self.identity.get('task') or args.get('task'),
+        summary = dict(name=self.name, group=self.group, kind=kind, task=self.task,
                     model=self.config.get('model') or args.get('model') or self.card.get('model'),
                     dataset=self.identity.get('dataset_name'), epochs=len(self.history()) or args.get('epochs'),
                     imgsz=args.get('imgsz'), status=_read(self.path / 'outcome.json').get('status') or self.card.get('status'),
-                    date=self.config.get('started_at') or self.card.get('date'))
+                    date=self.config.get('started_at') or self.card.get('date'), parameters=args)
         identity = self.identity
         split = self.card.get('split') or identity.get('evaluated_split')
         if split is None and kind == 'training':
@@ -315,9 +471,23 @@ class Result:
         return display_table(pd.Series(details, name=self.name).to_frame())
 
     def load_dataset(self):
+        reference = _read(self.path / 'dataset_ref.json')
+        if reference:
+            folder = ds.restore_dataset_reference(reference)
+            definition = _read(folder / 'definition.json')
+            if definition:
+                dataset = Dataset(definition['item'], definition['task'], definition['split'], definition['train_images'],
+                                  prepare_splits=definition.get('prepare_splits'))
+                dataset._storage_name = folder.relative_to(settings.DATA / 'datasets').as_posix()
+                expected = self.config.get('data') or self.card.get('data')
+                if expected:
+                    dataset.identity = expected
+                return dataset
+            identity = _read(folder / 'identity.json')
+            return _dataset_from(identity, prepared=folder)
         identity = self.identity
         snapshot_path = self.path / 'dataset/experiment.yaml'
-        if not identity.get('dataset_version') and (snapshot_path.is_file() or (self.path / 'config.yaml').is_file()):
+        if not identity.get('dataset_name') and (snapshot_path.is_file() or (self.path / 'config.yaml').is_file()):
             return ds.historical_dataset(self.path)
         if snapshot_path.is_file():
             snapshot = _read(snapshot_path)
@@ -341,7 +511,7 @@ class Result:
         if checkpoint not in ('best', 'last'):
             raise ValueError(checkpoint)
         path = self.path / 'weights' / (checkpoint + '.pt')
-        if self.config.get('group') == 'eating_sequence':
+        if self.identity.get('sequence_manifest'):
             raise ValueError('Ten checkpoint PyTorch wczytuje architektura ResNet18 w sequence_comparison.ipynb.')
         if not path.is_file() and self.card.get('parent'):
             parent = load_result(self.card['parent'])
@@ -369,7 +539,7 @@ class Result:
                 return model
             dataset = self.load_dataset()
             enable_checkpoints(model, self.path.relative_to(ROOT).as_posix(),
-                               _read(self.path / 'checkpoint_config.json').get('every', 5), dataset=dataset)
+                               _read(self.path / 'checkpoint_config.json').get('every', 5), dataset=dataset, group=self.group)
         return model
 
     def plot(self):
@@ -401,25 +571,60 @@ def _local_results():
     for folder in ('training', 'feeder_detection/training', 'eating_classification/training', 'runs',
                    'experiments', 'learning_curves'):
         for marker in ('model.yaml', 'args.yaml', 'result.json'):
-            paths.update(p.parent for p in (ROOT / folder).rglob(marker) if not any(part == 'previous' or part.startswith('.') for part in p.relative_to(ROOT).parts))
-    paths.update(p.parent for p in (ROOT / 'experiments').glob('*.v*/result/experiment.json'))
-    return sorted(paths | {experiment_path(n) for n in experiment_index()})
+            for path in (ROOT / folder).rglob(marker):
+                parts = path.relative_to(ROOT / folder).parts[:-1]
+                if len(parts) > 1 and Result(path.parent).group == parts[0]:
+                    parts = parts[1:]  # nazwa grupy nie jest filtrem artefaktów (np. previous)
+                if not any(part == 'previous' or part.startswith('.') for part in parts):
+                    paths.add(path.parent)
+    for pattern in ('*.v*/result/experiment.json', '*/*.v*/result/experiment.json'):
+        for card in (ROOT / 'experiments').glob(pattern):
+            namespace = card.parent.parent.parent
+            index = _read(namespace / 'index.json')
+            name = _read(card).get('name')
+            item = index.get(name)
+            current = next((v['path'] for v in item['versions'] if v['version'] == item['current']), None) if item else None
+            if current is None or card.parent == namespace / current:
+                paths.add(card.parent)
+    paths.update(experiment_path(n) for n in experiment_index())
+    for index in (ROOT / 'experiments').glob('*/index.json'):
+        paths.update(experiment_path(n, group=index.parent.name) for n in experiment_index(group=index.parent.name))
+
+    def visible(path):
+        base = next((ROOT / folder for folder in (*TRAINING_FOLDERS.values(), 'runs', 'experiments', 'learning_curves')
+                     if path.is_relative_to(ROOT / folder)), ROOT)
+        parts = path.relative_to(base).parts
+        if len(parts) > 1 and Result(path).group == parts[0]:
+            parts = parts[1:]
+        return not any(part == 'previous' or part.startswith('.') for part in parts)
+
+    return sorted(path for path in paths if visible(path))
 
 
-def load_result(name):
+def _selected_results(*, task=None, group=None):
+    group = _result_group(group)
+    if task is not None and task not in TRAINING_FOLDERS:
+        raise ValueError('Wybierz task: pig, feeder lub eating.')
+    results = [Result(path) for path in _local_results()]
+    return [r for r in results if (task is None or r.task == task) and (group is None or r.group == group)]
+
+
+def load_result(name, *, group=None, task=None):
+    """Wczytaj jednoznaczną nazwę w grupie lub pełną ścieżkę względem results/."""
+    group = _result_group(group)
+    if task is not None and task not in TRAINING_FOLDERS:
+        raise ValueError('Wybierz task: pig, feeder lub eating.')
     name = hf.relative_path(name)
     direct = ROOT / name
     if '/' in name and direct.resolve() == direct and any((direct / marker).is_file() for marker in ('model.yaml', 'args.yaml', 'result.json', 'experiment.json', 'model_comparison.csv', 'learning_curve.csv')):
-        return Result(direct)
-    paths = _local_results()
-    matches = [p for p in paths if p.relative_to(ROOT).as_posix() == name or p.name == name]
-    if not matches and name in experiment_index():
-        matches = [experiment_path(name)]
+        result = Result(direct)
+        if (group is not None and result.group != group) or (task is not None and result.task != task):
+            raise ValueError(f'{name}: wynik nie odpowiada wskazanej grupie lub zadaniu.')
+        return result
+    results = _selected_results(task=task, group=group)
+    matches = [r.path for r in results if r.path.relative_to(ROOT).as_posix() == name or r.name == name]
     if not matches:
-        cards = [p for p in paths if p.name == 'result' and _read(p / 'experiment.json').get('name') == name]
-        if len(cards) == 1:
-            return Result(cards[0])
-        key = hf.remote_result_key(name)
+        key = hf.remote_result_key(name, group=group, task=task)
         revision = hf.training_status(key)['revision']
         hf.download_results(key, revision=revision)
         path = ROOT / key
@@ -431,25 +636,34 @@ def load_result(name):
             write_json(path / '.hf_checkpoint.json', dict(revision=revision))
         matches = [path]
     if len(matches) != 1:
-        raise ValueError(f'Niejednoznaczna nazwa {name}. Podaj ścieżkę względem results/.')
+        choices = ', '.join(p.relative_to(ROOT).as_posix() for p in matches)
+        raise ValueError(f'Niejednoznaczna nazwa {name}: {choices}. Podaj task, group lub ścieżkę względem results/.')
     return Result(matches[0])
 
 
-def list_results():
-    return display_table(pd.DataFrame([Result(p).summary() for p in _local_results()]))
+def list_results(*, task=None, group=None):
+    """Pokaż lokalne wyniki z grupą, parametrami i metrykami; bez filtrów pokaż wszystkie."""
+    rows = [r.summary() for r in _selected_results(task=task, group=group)]
+    frame = pd.DataFrame(rows) if rows else pd.DataFrame(columns=[
+        'name', 'group', 'kind', 'task', 'model', 'dataset', 'epochs', 'imgsz', 'parameters', 'path'])
+    with pd.option_context('display.max_columns', None, 'display.max_colwidth', None):
+        return display_table(frame)
 
 
-def compare_results(names):
-    patterns = [names] if isinstance(names, str) else list(names)
-    results = {}
-    local = _local_results()
+def compare_results(names=None, *, task=None, group=None):
+    """Porównaj nazwy/wzorce albo całą grupę głównych wyników (bez ocen potomnych)."""
+    patterns = [] if names is None else [names] if isinstance(names, str) else list(names)
+    local = _selected_results(task=task, group=group)
+    results = {r.path: r for r in local if not r.card.get('parent')} if names is None else {}
     for pattern in patterns:
-        matches = [p for p in local if fnmatchcase(p.name, pattern) or fnmatchcase(p.relative_to(ROOT).as_posix(), pattern)]
+        matches = [r for r in local if fnmatchcase(r.name, pattern) or fnmatchcase(r.path.relative_to(ROOT).as_posix(), pattern)]
+        if len(matches) > 1 and not any(ch in pattern for ch in '*?['):
+            matches = [load_result(pattern, task=task, group=group)]
         if not matches:
             if any(ch in pattern for ch in '*?['):
                 raise ValueError(f'Brak lokalnych wyników pasujących do {pattern}.')
-            matches = [load_result(pattern).path]
-        results.update({p: Result(p) for p in matches})
+            matches = [load_result(pattern, task=task, group=group)]
+        results.update({r.path: r for r in matches})
     signatures = {(r.identity.get('task'), r.identity.get('dataset_name'), r.identity.get('dataset_version'),
                    r.card.get('split') or r.identity.get('evaluated_split'), json.dumps(r.identity.get('dataset_sha256'), sort_keys=True))
                   for r in results.values()}
@@ -494,11 +708,13 @@ def show_results(result):
 
 
 def save_result(name, *, model=None, dataset=None, metrics=None, predictions=None, table=None,
-                files=(), parameters=None, split=None, parent=None, kind=None, metadata=None, stage=None, overwrite=False, **card_options):
+                files=(), parameters=None, split=None, parent=None, kind=None, metadata=None, stage=None, overwrite=False,
+                group=None, **card_options):
     """Zapisz natywny trening albo niezależny wynik analizy i opublikuj jego pliki."""
+    group = _result_group(group)
     if stage is not None:
         path = save_experiment(stage, mode='overwrite' if overwrite else 'create', name=name, kind=kind or 'analysis',
-                                           parameters=parameters, metrics=metrics, **card_options)
+                               parameters=parameters, metrics=metrics, group=group, **card_options)
         try:
             hf.upload_results(path, path.relative_to(ROOT).as_posix(), dry_run=False, overwrite=overwrite)
         except FileExistsError:
@@ -527,22 +743,39 @@ def save_result(name, *, model=None, dataset=None, metrics=None, predictions=Non
         elif trainer is not None and Path(trainer.save_dir).resolve().is_relative_to(ROOT):
             parent = Result(Path(trainer.save_dir).resolve())
     if parent is not None:
-        parent = load_result(parent) if isinstance(parent, str) else parent
+        parent = load_result(parent, group=group) if isinstance(parent, str) else parent
+        if group is not None and parent.group != group:
+            raise ValueError('Grupa ewaluacji musi odpowiadać grupie jej eksperymentu.')
+        group = parent.group
         if '/' in hf.relative_path(name):
             raise ValueError('Nazwa ewaluacji nie może zawierać ścieżki.')
         run = parent.path / 'evaluations' / name
     else:
         task = identity.get('task') or ('eating' if getattr(model, 'task', None) == 'classify' else 'pig')
-        run = _run(name, task if kind == 'training' else None)
+        if source and source.is_relative_to(ROOT) and name == source.name and group is None and _path_group(source) is not None:
+            run = source  # trening już zapisuje w grupie: uzupełnij jego kartę bez kopiowania
+        else:
+            run = _run(name, task if kind == 'training' else None, group)
     if run.resolve() != run or not run.is_relative_to(ROOT):
         raise ValueError(f'Nieprawidłowy katalog wyniku: {run}')
+    if source and source != run and group is not None:
+        raise ValueError('Trening grupy musi zapisywać bezpośrednio w jej katalogu. '
+                         'Użyj enable_checkpoints(..., group=...) przed model.train().')
+    if group is None:
+        group = Result(run).group
     key = run.relative_to(ROOT).as_posix()
     args = parameters or {}
     values = metrics.results_dict if hasattr(metrics, 'results_dict') else metrics
     if source and dataset is not None:
-        expected = dataset.directory if dataset.task == 'eating' else dataset.create_yaml()
+        expected = prepare_dataset(dataset)
         if Path(trainer.args.data).resolve() != expected.resolve():
             raise ValueError('Zbiór różni się od danych treningowych modelu.')
+    if dataset is not None:
+        data_path = prepare_dataset(dataset)
+        data_folder = data_path if data_path.is_dir() else data_path.parent.parent
+        reference = ds.dataset_reference_file(data_folder)
+    else:
+        reference = None
     native = source == run
     exists = (run / 'result.json').is_file() or (run.exists() and not native)
     if exists and not overwrite:
@@ -591,7 +824,7 @@ def save_result(name, *, model=None, dataset=None, metrics=None, predictions=Non
             measured = getattr(model, 'metrics', None)
             if values is None and hasattr(measured, 'results_dict'):
                 values = measured.results_dict
-        card = dict(name=Path(name).name, type=kind, status='completed', date=datetime.now(timezone.utc).isoformat(),
+        card = dict(name=Path(name).name, group=group, type=kind, status='completed', date=datetime.now(timezone.utc).isoformat(),
                     data=identity, split=split, metrics=values, parameters=args, metadata=metadata, artifacts=artifact_hashes,
                     model=str(getattr(model, 'ckpt_path', '') or args.get('model', '')) or None,
                     device=str(trainer.device) if trainer is not None else args.get('device'),
@@ -599,10 +832,14 @@ def save_result(name, *, model=None, dataset=None, metrics=None, predictions=Non
                     parent=parent.path.relative_to(ROOT).as_posix() if parent else None,
                     checkpoint_sha256=digest(parent.path / 'weights/best.pt') if parent and (parent.path / 'weights/best.pt').is_file() else None)
         write_json(stage / 'result.json', card)
+        if reference:
+            write_json(stage / 'dataset_ref.json', reference)
         if native and (attachments or table is not None or predictions is not None):
             raise ValueError('Zapisz dodatkowe artefakty jako osobny wynik.')
         if native:
             write_json(run / 'result.json', card)
+            if reference:
+                write_json(run / 'dataset_ref.json', reference)
         else:
             if run.exists():
                 backup = run.with_name('.' + run.name + '.previous.' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%f'))
@@ -635,28 +872,31 @@ def save_result(name, *, model=None, dataset=None, metrics=None, predictions=Non
     return Result(run)
 
 
-def _root():
+def _root(group=None):
     root = settings.ROOT / 'results/experiments'
+    group = _result_group(group)
+    if group is not None:
+        root /= group
     if root.resolve() != root or any((root / name).is_symlink() for name in ('index.json', '.lock')):
         raise ValueError(f'Niedozwolone dowiązanie w rejestrze: {root}')
     return root
 
 
-def experiment_index():
-    path = _root() / 'index.json'
+def experiment_index(*, group=None):
+    path = _root(group) / 'index.json'
     return json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
 
 
 @contextmanager
-def _edit_index():
-    root = _root()
+def _edit_index(group=None):
+    root = _root(group)
     root.mkdir(parents=True, exist_ok=True)
     with FileLock(root / '.lock'):
-        yield experiment_index()
+        yield experiment_index(group=group)
 
 
-def _write_index(index):
-    write_json(_root() / 'index.json', index)
+def _write_index(index, group=None):
+    write_json(_root(group) / 'index.json', index)
 
 
 def _ask(question):
@@ -670,19 +910,19 @@ def _ask(question):
         raise RuntimeError('Ten notebook nie obsługuje pytań. Przerwano zapis.') from exc
 
 
-def _version_path(item, version=None):
+def _version_path(item, version=None, *, group=None):
     number = item['current'] if version is None else version
     entry = next((v for v in item['versions'] if v['version'] == number), None)
     if entry is None:
         raise ValueError(f'Nieznana wersja eksperymentu: {number}')
-    path = _root() / entry['path']
-    if path.resolve() != path or not path.is_relative_to(_root()) or '..' in path.parts:
+    path = _root(group) / entry['path']
+    if path.resolve() != path or not path.is_relative_to(_root(group)) or '..' in path.parts:
         raise ValueError('Nieprawidłowa ścieżka wersji w indeksie.')
     return path
 
 
-def experiment_path(name, version=None):
-    return _version_path(experiment_index()[name], version)
+def experiment_path(name, version=None, *, group=None):
+    return _version_path(experiment_index(group=group)[name], version, group=group)
 
 
 def _group(path):
@@ -698,7 +938,8 @@ def _group(path):
 
 
 def save_experiment(stage, *, mode, name, keep, kind, notebook, note='', models=(),
-                    feeder_source=None, data=None, parameters=None, metrics=None, references=(), historical=False, original_date=None):
+                    feeder_source=None, data=None, parameters=None, metrics=None, references=(), historical=False, original_date=None,
+                    group=None):
     """Kopiuj wybrane pliki z katalogu roboczego dopiero po decyzji o zapisie."""
     if mode not in ('none', 'ask', 'save', 'create', 'overwrite'):
         raise ValueError('SAVE_MODE musi mieć wartość ask, save lub none.')
@@ -721,7 +962,8 @@ def save_experiment(stage, *, mode, name, keep, kind, notebook, note='', models=
         raise ValueError('Wybierz grupy metrics, tables, images lub video.')
     if not name:
         name = _ask('Nazwa eksperymentu: ')
-    with _edit_index() as index:
+    group = _result_group(group)
+    with _edit_index(group) as index:
         while True:
             if not re.fullmatch(r'[\w-][\w. -]{0,99}', name) or name.endswith(('.', ' ')):
                 raise ValueError('Podaj nazwę do 100 znaków, bez ścieżki.')
@@ -731,7 +973,7 @@ def save_experiment(stage, *, mode, name, keep, kind, notebook, note='', models=
             if mode == 'create':
                 raise FileExistsError(f'{name}: wynik już istnieje. Użyj overwrite=True, aby świadomie nadpisać wynik lokalnie i na Hugging Face.')
             if mode == 'overwrite':
-                old = _version_path(previous)
+                old = _version_path(previous, group=group)
                 break
             print(f'Eksperyment o nazwie {name} już istnieje. Co chcesz zrobić?')
             action = _ask('1. Podaj inną nazwę  2. Zastąp wcześniejszy wynik  3. Anuluj zapis [3]: ')
@@ -740,14 +982,14 @@ def save_experiment(stage, *, mode, name, keep, kind, notebook, note='', models=
                 continue
             if action != '2':
                 return None
-            old = _version_path(previous)
+            old = _version_path(previous, group=group)
             print(f'Zastępujesz aktywną wersję {previous["current"]} w {old}')
             print('\n'.join(str(p.relative_to(old)) for p in sorted(old.rglob('*')) if p.is_file()))
             if _ask(f'Aby potwierdzić zastąpienie, wpisz dokładnie „{name}”: ') != name:
                 return None
             break
 
-        root = _root()
+        root = _root(group)
         version = len(previous['versions']) + 1 if previous else 1
         revision = root / f'{name}.v{version}.{uuid4().hex[:12]}'
         date = datetime.now(timezone.utc).isoformat(timespec='seconds')
@@ -757,8 +999,8 @@ def save_experiment(stage, *, mode, name, keep, kind, notebook, note='', models=
             result.mkdir(parents=True)
             files = {}
             for path in sorted(stage.rglob('*')):
-                group = _group(path)
-                if not path.is_file() or group not in keep:
+                artifact_group = _group(path)
+                if not path.is_file() or artifact_group not in keep:
                     continue
                 relative = path.relative_to(stage)
                 if path.resolve() != path or relative == Path('experiment.json'):
@@ -766,12 +1008,12 @@ def save_experiment(stage, *, mode, name, keep, kind, notebook, note='', models=
                 target = result / relative
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(path, target)
-                files[str(relative)] = group
+                files[str(relative)] = artifact_group
             commit = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=settings.ROOT,
                                     capture_output=True, text=True).stdout.strip() or None
             model_info = [{'path': str(p), 'sha256': digest(p) if Path(p).is_file() else None}
                           for p in models if p is not None]
-            card = dict(name=name, version=version, date=original_date if historical else date, registered_at=date, type=kind, notebook=notebook,
+            card = dict(name=name, group=group, version=version, date=original_date if historical else date, registered_at=date, type=kind, notebook=notebook,
                         git_commit=None if historical else commit, historical=historical, models=model_info or None, feeder_source=feeder_source,
                         data=data, parameters=parameters, metrics=metrics if 'metrics' in keep else None,
                         files=files, references=list(map(str, references)), note=note)
@@ -783,7 +1025,10 @@ def save_experiment(stage, *, mode, name, keep, kind, notebook, note='', models=
         item['current'] = version
         item['versions'].append(dict(version=version, date=date, path=str((revision / 'result').relative_to(root))))
         try:
-            _write_index(index)
+            if group is None:
+                _write_index(index)
+            else:
+                _write_index(index, group)
         except OSError:
             shutil.rmtree(revision)  # własna nowa paczka, jeszcze niewidoczna w indeksie
             raise
@@ -791,27 +1036,33 @@ def save_experiment(stage, *, mode, name, keep, kind, notebook, note='', models=
     return revision / 'result'
 
 
-def add_note(name, text, version=None):
+def add_note(name, text, version=None, *, group=None):
     if not text.strip():
         raise ValueError('Wpisz treść notatki.')
-    with _edit_index() as index:
+    with _edit_index(group) as index:
         item = index[name]
         number = item['current'] if version is None else version
         if number not in [v['version'] for v in item['versions']]:
             raise ValueError('Nieznana wersja.')
         item['notes'].append(dict(version=number, date=datetime.now(timezone.utc).isoformat(), text=text))
-        _write_index(index)
+        if group is None:
+            _write_index(index)
+        else:
+            _write_index(index, group)
 
 
-def restore_version(name, version, *, confirmed=False):
-    with _edit_index() as index:
+def restore_version(name, version, *, confirmed=False, group=None):
+    with _edit_index(group) as index:
         item = index[name]
-        card = _version_path(item, version) / 'experiment.json'
+        card = _version_path(item, version, group=group) / 'experiment.json'
         if not card.is_file():
             raise FileNotFoundError(card)
         if confirmed or _ask(f'Uaktywnić {name} v{version} zamiast v{item["current"]}? [tak/N] ').lower() == 'tak':
             item['current'] = version
-            _write_index(index)
+            if group is None:
+                _write_index(index)
+            else:
+                _write_index(index, group)
 
 
 def detection_data(run, part=None):
@@ -1029,27 +1280,36 @@ def dataset_experiments(dataset_name, dataset_version=None):
         scores = outcome.get('best/val', {})
         labels = {'metrics/precision(B)': 'Precision', 'metrics/recall(B)': 'Recall',
                   'metrics/mAP50(B)': 'mAP50', 'metrics/mAP50-95(B)': 'mAP50–95'}
-        rows.append({'Eksperyment': folder.name, 'Wersja zbioru': data['dataset_version'],
+        rows.append({'Eksperyment': folder.name, 'Wersja zbioru': data.get('dataset_version'),
                      'Typ': model['task'], 'Część': 'val', 'Data': model['started_at'],
                      'Model': model['model'], 'Wynik': str(folder), 'Status': outcome.get('status'),
                      **{labels.get(k, k): v for k, v in scores.items()}})
     return rows
 
 
-def run_path(group, name, source, parameters, identity):
-    """Czytelny adres wariantu, stabilny przy ponownym otwarciu notebooka."""
+def run_path(group, name, source, parameters, identity, *, legacy_groups=()):
+    """Stabilny adres w grupie zadania; istniejące warianty runs/ pozostają na miejscu."""
     import hashlib
 
-    for segment in (group, name):
-        if not re.fullmatch(r'[\w.-]+', segment) or segment in ('.', '..'):
-            raise ValueError(f'Nieprawidłowa nazwa wariantu: {segment}')
+    group = _result_group(group)
+    if not re.fullmatch(r'[\w.-]+', name) or name in ('.', '..'):
+        raise ValueError(f'Nieprawidłowa nazwa wariantu: {name}')
     source_path = Path(source)
     source_name = source_path.relative_to(settings.ROOT).as_posix() if source_path.is_relative_to(settings.ROOT) else str(source)
     explicit_weights = source_path.is_absolute() or source_path.parent != Path('.')
     config = dict(source=source_name, parameters={k: v for k, v in parameters.items() if k != 'device'},
                   data=identity, weights=digest(source_path) if explicit_weights and source_path.is_file() else None)
     key = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()[:20]
-    run = settings.ROOT / 'results/runs' / group / f'{name}-{key}'
+    run = _run(f'{name}-{key}', identity['task'], group)
+    if group is not None:
+        candidates = [run, *(ROOT / 'runs' / _result_group(g) / run.name for g in (group, *legacy_groups))]
+        if name.startswith('portable-'):
+            candidates.append(ROOT / group / run.name)
+        existing = sorted({path for path in candidates if path.is_dir()})
+        if len(existing) > 1:
+            raise ValueError(f'Niejednoznaczny wariant: {existing}. Wskaż konkretny wynik przez load_result().')
+        if existing:
+            run = existing[0]
     if not explicit_weights and source_path.is_file() and (run / 'model.yaml').exists():
         original = yaml.safe_load((run / 'model.yaml').read_text(encoding='utf-8'))
         if original.get('source_sha256') and digest(source_path) != original['source_sha256']:

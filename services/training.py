@@ -151,6 +151,52 @@ def next_mode(run):
     return 'resume' if (run / 'weights/last.pt').is_file() else 'new'
 
 
+def inspect_training(key):
+    """Wybierz new/resume/completed po ścisłej kontroli lokalnej i HF, bez zapisu."""
+    key = hf.relative_path(key)
+    run = settings.ROOT / 'results' / key
+    if run.resolve() != run or not run.is_relative_to(settings.ROOT / 'results'):
+        raise ValueError(f'Nieprawidłowy katalog runu: {run}')
+    revision, files = hf.remote_files()
+    remote = hf.training_status(key, revision=revision)['status']
+    prefix = f'results/{key}/'
+    selected = {p.removeprefix(prefix): item for p, item in files.items() if p.startswith(prefix)}
+    required = ('weights/best.pt', 'weights/last.pt', 'results.csv', 'model.yaml', 'args.yaml')
+    if selected and (remote not in {'checkpoint', 'completed'} or
+                     any(name not in selected or not selected[name].size for name in required)):
+        raise ValueError(f'{key}: niepełny run HF.')
+    local = None
+    if run.exists():
+        if any(not (run / name).is_file() or not (run / name).stat().st_size for name in required):
+            raise ValueError(f'{key}: niepełny run lokalny.')
+        local = 'completed' if next_mode(run) is None or (run / 'completed.txt').is_file() else 'checkpoint'
+        card = run / 'result.json'
+        if card.is_file():
+            if json.loads(card.read_text())['status'] != 'completed':
+                raise ValueError(f'{key}: niepełna karta wyniku.')
+            local = 'completed'
+        if selected:
+            if remote == 'completed' and local != 'completed':
+                raise RuntimeError(f'{key}: HF zakończony, lokalny checkpoint nieukończony.')
+            if not hf.same_file(run / 'model.yaml', selected['model.yaml']):
+                raise RuntimeError(f'{key}: konflikt konfiguracji lokalnej i HF.')
+            differences = any(not (run / name).is_file() or not hf.same_file(run / name, item)
+                              for name, item in selected.items())
+            if differences:
+                receipt = run / '.hf_checkpoint.json'
+                previous = json.loads(receipt.read_text()).get('revision') if receipt.is_file() else None
+                if not previous or remote == 'completed':
+                    raise RuntimeError(f'{key}: konflikt plików lokalnych i HF.')
+                _, baseline = hf.remote_files(previous)
+                baseline = {p.removeprefix(prefix): item for p, item in baseline.items() if p.startswith(prefix)}
+                if not baseline or set(baseline) != set(selected) or any(
+                        baseline[name].blob_id != selected[name].blob_id for name in baseline):
+                    raise RuntimeError(f'{key}: inny proces zmienił run HF.')
+    state = local or (remote if selected else None)
+    mode = {'checkpoint': 'resume', 'completed': 'completed', None: 'new'}[state]
+    return dict(mode=mode, path=run, local=local, remote=remote, revision=revision)
+
+
 @contextmanager
 def run_session(run, source, mode, parameters, identity, group, *, weights=None, lineage=None,
                 model=None, checkpoint_every=0, architecture=None):
@@ -178,8 +224,8 @@ def run_session(run, source, mode, parameters, identity, group, *, weights=None,
             if info.get('data') is not None and info['data'] != identity:
                 raise ValueError('Dane różnią się od zapisanych na początku treningu.')
             saved = info.get('parameters', {})
-            if 'group' in info and {k: v for k, v in saved.items() if k != 'device'} != {
-                    k: v for k, v in parameters.items() if k != 'device'}:
+            if 'group' in info and {k: v for k, v in saved.items() if k not in {'device', 'plots'}} != {
+                    k: v for k, v in parameters.items() if k not in {'device', 'plots'}}:
                 raise ValueError('Zmiana parametrów wymaga nowego treningu.')
             if info.get('group') and (info['group'] != group or info['model'] != source_name):
                 raise ValueError('Zmiana modelu lub grupy wymaga nowego treningu.')
@@ -199,7 +245,7 @@ def run_session(run, source, mode, parameters, identity, group, *, weights=None,
             if mode == 'finetune' and parent.is_file():
                 parent_id = yaml.safe_load(parent.read_text(encoding='utf-8')).get('run_id')
             libraries = {}
-            for package in ('torch', 'torchvision', 'numpy', 'pillow', 'opencv-python', 'ultralytics'):
+            for package in ('torch', 'torchvision', 'numpy', 'pillow', 'opencv-python', 'ultralytics', 'albumentations'):
                 try:
                     libraries[package] = version(package)
                 except PackageNotFoundError:
@@ -240,6 +286,8 @@ def training_session(run, source, mode, parameters, *, data=None, identity=None,
     run = Path(run).resolve()
     data = Path(data).resolve() if data is not None else verify_dataset(run)
     identity = identity if identity is not None else detection_identity(run)
+    from .datasets import dataset_reference_file
+    prepared = data if data.is_dir() else data.parent.parent
     task = 'classify' if identity['task'] == 'eating' else 'detect'
     group = group or {'eating': 'eating_models', 'feeder': 'feeder_detection', 'pig': 'detection_models'}[identity['task']]
     if mode not in ('new', 'resume', 'finetune'):
@@ -250,7 +298,8 @@ def training_session(run, source, mode, parameters, *, data=None, identity=None,
             model = load_resume_model(run, data)
         else:
             verify_resume_checkpoint(model, run, data)
-        options = dict(resume=True, data=str(data), save_dir=str(run), device=parameters.get('device'))
+        options = dict(resume=True, data=str(data), save_dir=str(run), device=parameters.get('device'),
+                       plots=parameters.get('plots', True))
     else:
         if mode == 'finetune' and (Path(source).suffix != '.pt' or not Path(source).is_file()):
             raise ValueError('Fine-tuning wymaga ścieżki do wcześniejszych wag .pt.')
@@ -265,6 +314,12 @@ def training_session(run, source, mode, parameters, *, data=None, identity=None,
     architecture = config.get('yaml_file') if isinstance(config, dict) else None
     with run_session(run, source, mode, parameters, identity, group, weights=weights, lineage=lineage,
                      model=model, checkpoint_every=checkpoint_every, architecture=architecture or Path(source).stem) as (outcome, finish):
+        if (prepared / 'prepared.json').is_file():
+            reference = dataset_reference_file(prepared)
+            path = run / 'dataset_ref.json'
+            if path.is_file() and json.loads(path.read_text(encoding='utf-8')) != reference:
+                raise ValueError('Referencja zbioru różni się od zapisanej w treningu.')
+            write_json(path, reference)
         if mode == 'resume' and digest(run / 'weights/last.pt') != checkpoint_hash:
             raise RuntimeError('Checkpoint zmienił się podczas otwierania treningu.')
 

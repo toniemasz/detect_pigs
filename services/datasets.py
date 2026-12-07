@@ -25,20 +25,39 @@ SPLIT_LABELS = {'train': 'Treningowy', 'val': 'Walidacyjny', 'test': 'Testowy'}
 
 
 def dataset_catalog():
+    """Nazwane, niezmienne zbiory oraz odczyt historycznego katalogu."""
     path = settings.DATA / 'metadata/datasets.json'
-    return json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+    old = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+    catalog = {}
+    for name, versions in old.items():
+        for item in versions:
+            unique = name if item is versions[-1] else f"{name}__legacy_v{item['version']}"
+            catalog[unique] = [dict(item, name=unique)]
+    aliases = dataset_aliases().get('names', {})
+    catalog = {aliases.get(name, name): [dict(items[0], name=aliases.get(name, name))]
+               for name, items in catalog.items() if 'verification' not in name}
+    for source in (settings.DATA / 'datasets').glob('**/source.json'):
+        name = source.parent.relative_to(settings.DATA / 'datasets').as_posix()
+        item = json.loads(source.read_text(encoding='utf-8'))
+        catalog[name] = [dict(item, name=name)]
+    return catalog
 
 
 def load_dataset(name, version=None):
-    versions = dataset_catalog().get(name, [])
-    if not versions:
-        raise ValueError(f'Nieznany zbiór: {name}. Utwórz go na stronie podziału danych.')
-    if version is None:
-        return versions[-1]
-    for item in versions:
-        if item['version'] == version:
-            return item
-    raise ValueError(f'{name}: brak wersji {version}.')
+    # Wersja jest akceptowana wyłącznie przy odczycie dawnych referencji.
+    if version is not None:
+        path = settings.DATA / 'metadata/datasets.json'
+        old = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+        for item in old.get(name, []):
+            if item['version'] == version:
+                return item
+    name = dataset_aliases().get('names', {}).get(name, name)
+    items = dataset_catalog().get(name)
+    if not items:
+        raise ValueError(f'Nieznany zbiór: {name}')
+    if version is not None and items[0].get('version') != version:
+        raise ValueError(f'Brak zbioru {name} w wersji {version}.')
+    return items[0]
 
 
 def recording_lighting(record):
@@ -54,7 +73,7 @@ def pen_key(ident, records):
 
 
 def dataset_reference(dataset):
-    return {'dataset_name': dataset['name'], 'dataset_version': dataset['version']}
+    return dict(dataset_name=dataset['name'], **({'dataset_version': dataset.get('version')} if dataset.get('version') is not None else {}))
 
 
 def capture_samples(ids):
@@ -76,83 +95,47 @@ def capture_samples(ids):
     return captured
 
 
-def save_dataset(name, split, targets, *, lighting='all', purpose='training', expected_version=0,
+def save_dataset(name, split, targets=None, *, lighting='all', purpose=None,
                  source=None, task=None, sync_after=True):
-    """Każdy zapis tworzy niezmienną wersję; poprzednie pozostają w katalogu."""
+    """Zapisz nową nazwę bez aktualizacji istniejącego składu."""
     from datetime import datetime, timezone
     from filelock import FileLock
-    import shutil
-
+    from .io import write_new
     if not re.fullmatch(r'[\w-][\w. -]{0,99}', name) or name.endswith(('.', ' ')):
         raise ValueError('Nazwa zbioru: do 100 znaków, bez ścieżki.')
-    if lighting not in ('all', 'bright', 'dark') or purpose not in ('training', 'evaluation'):
-        raise ValueError('Nieprawidłowy rodzaj zbioru lub oświetlenia.')
-    if (set(targets) != set(SPLIT_LABELS) or any(type(v) is not int or not 0 <= v <= 100 for v in targets.values())
-            or sum(targets.values()) != 100):
-        raise ValueError('Docelowe udziały muszą być liczbami całkowitymi od 0 do 100 i sumować się do 100%.')
-    if purpose == 'training' and (not targets['train'] or not targets['val']):
-        raise ValueError('Zbiór treningowy wymaga dodatnich celów train i val.')
-    if purpose == 'evaluation' and targets['train']:
-        raise ValueError('Zbiór ewaluacyjny nie ma części treningowej.')
-    records = read_registry()
-    split = {part: sorted(ids) for part, ids in split.items()}
-    validate_split(split, records, purpose=purpose)
+    records = source['recording_metadata'] if source else read_registry()
+    split = {part: sorted(split.get(part, [])) for part in SPLIT_LABELS}
+    validate_split(split, records)
     conflicts = leakage_warnings(split, records)
     if conflicts:
-        raise ValueError('Rozdziel całe kojce. ' + conflicts[0])
+        raise ValueError(conflicts[0])
     ids = [ident for group in split.values() for ident in group]
-    if lighting != 'all' and any(recording_lighting(records[i]) != lighting for i in ids):
-        raise ValueError('Wybrane nagrania nie pasują do oświetlenia zbioru. Popraw opis w metadanych lub wybór nagrań.')
     samples = {i: source['samples'][i] for i in ids} if source else capture_samples(ids)
-    if task is not None:
-        hashes = {}
-        label = 'feeder_label' if task == 'feeder' else 'pig_label'
-        for part, group in split.items():
-            for ident in group:
-                if not any(s.get(label) is not None for s in samples[ident]):
-                    raise ValueError(f'{ident}: brak zatwierdzonych próbek dla {task}.')
-                for sample in samples[ident]:
-                    if hashes.setdefault(sample['image_sha256'], part) != part:
-                        raise ValueError(f"{ident}: identyczny obraz występuje w różnych częściach.")
-    path = settings.DATA / 'metadata/datasets.json'
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with FileLock(path.with_suffix('.lock')):
-        catalog = dataset_catalog()
-        versions = catalog.get(name, [])
-        if len(versions) != expected_version:
-            raise ValueError('Zbiór zmienił się od odczytu albo nazwa jest zajęta. Odśwież stronę.')
-        # Samodzielny test chronimy także przed treningiem w innym nazwanym zbiorze.
-        for other_versions in catalog.values():
-            for other in other_versions:
-                if purpose == 'training' and other['purpose'] == 'evaluation':
-                    held = other['recordings']['test']
-                    used = split['train'] + split['val']
-                elif purpose == 'evaluation' and other['purpose'] == 'training':
-                    held = split['test']
-                    used = other['recordings']['train'] + other['recordings']['val']
-                else:
-                    continue
-                if {pen_key(i, records) for i in held} & {pen_key(i, records) for i in used}:
-                    raise ValueError(f'Test koliduje z treningiem lub walidacją zbioru {other["name"]}, '
-                                     f'wersja {other["version"]}. Wybierz niezależne kojce.')
-        item = dict(schema_version=1, name=name, version=len(versions) + 1, created_at=datetime.now(timezone.utc).isoformat(),
-                    purpose=purpose, lighting=lighting, targets=targets, recordings=split, samples=samples,
-                    recording_metadata={i: records[i] for i in ids})
-        if source:
-            item['recording_metadata'] = {i: source['recording_metadata'][i] for i in ids}
-            validate_split(split, item['recording_metadata'], purpose=purpose)
-            if leakage_warnings(split, item['recording_metadata']):
-                raise ValueError('Kojec źródłowy występuje w kilku częściach.')
-        if task:
-            item['task'] = task
-        if path.exists():
-            backup = settings.DATA / 'backups' / f'datasets_{datetime.now(timezone.utc):%Y%m%dT%H%M%S%fZ}.json'
-            backup.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(path, backup)
-        catalog.setdefault(name, []).append(item)
-        atomic_write(path, json.dumps(catalog, ensure_ascii=False, indent=2) + '\n')
-        if sync_after:
-            auto_sync()
+    hashes = {}
+    for part, group in split.items():
+        for ident in group:
+            for sample in samples[ident]:
+                if hashes.setdefault(sample['image_sha256'], part) != part:
+                    raise ValueError('Identyczny obraz występuje w różnych częściach.')
+    item = dict(schema_version=2, name=name, purpose='training' if split['train'] else 'evaluation',
+                created_at=datetime.now(timezone.utc).isoformat(), lighting=lighting,
+                targets=targets or {}, recordings=split, samples=samples,
+                recording_metadata={i: records[i] for i in ids}, task=task or 'pig')
+    root = settings.DATA / 'datasets'
+    root.mkdir(parents=True, exist_ok=True)
+    with FileLock(root / '.catalog.lock'):
+        if name in dataset_catalog():
+            raise FileExistsError(f'{name}: wybierz nową nazwę zbioru.')
+        folder = root / name
+        folder.mkdir(exist_ok=True)
+        write_new(folder / 'source.json', json.dumps(item, ensure_ascii=False, indent=2).encode())
+    if sync_after:
+        from .huggingface import sync_named_dataset
+        import warnings
+        try:
+            sync_named_dataset(folder)
+        except Exception as exc:
+            warnings.warn(f'Zbiór zapisany lokalnie. Błąd synchronizacji HF: {exc}')
     return item
 
 
@@ -282,10 +265,8 @@ def validate_split(split, records, *, purpose='training'):
             source = records[ident].get('filepath')
             if source and sources.setdefault(file_identity(source), part) != part:
                 raise ValueError(f'{ident}: ten sam plik nagrania występuje w różnych zbiorach.')
-    if purpose == 'training' and (not split['train'] or not split['val']):
-        raise ValueError('Wybierz co najmniej jedno nagranie do train i jedno do val.')
-    if purpose == 'evaluation' and (split['train'] or not (split['val'] or split['test'])):
-        raise ValueError('Zbiór ewaluacyjny wymaga val lub test i pustego train.')
+    if not seen:
+        raise ValueError('Zbiór musi zawierać przynajmniej jedno nagranie.')
     return split
 
 
@@ -397,9 +378,8 @@ def leakage_warnings(split, records):
 
 
 def dataset_config(folder, split, class_name=settings.CLASS_NAME):
-    paths = {part: f'{part}.txt' for part in split if split[part]}
-    if not split['train']:
-        paths = {'train': None, 'val': paths.get('val', paths.get('test')), **paths}
+    paths = {'train': None, 'val': None}
+    paths.update({part: f'{part}.txt' for part in split if split[part]})
     return {'path': str(Path(folder).resolve()), **paths, 'names': {0: class_name}}
 
 
@@ -427,8 +407,8 @@ def write_detection_dataset(run, dataset, split, *, feeder=False, purpose='train
             samples = [s for s in dataset['samples'][ident] if s.get(label_key) is not None]
             if not samples:
                 raise ValueError(f'{ident}: brak zapisanych etykiet {"paśnika" if feeder else "świń"} '
-                                 f'w zbiorze {dataset["name"]}, wersja {dataset["version"]}. '
-                                 'Uzupełnij anotacje i zapisz nową wersję zbioru na stronie.')
+                                 f'w zbiorze {dataset["name"]}. '
+                                 'Uzupełnij anotacje i zapisz zbiór pod nową nazwą.')
             for sample in samples:
                 image = settings.ROOT / sample['image'].replace('\\', '/')
                 if digest(image) != sample['image_sha256']:
@@ -441,7 +421,11 @@ def write_detection_dataset(run, dataset, split, *, feeder=False, purpose='train
                 except OSError as exc:
                     if getattr(exc, 'winerror', None) != 1314:
                         raise
-                    shutil.copyfile(image, target)
+                    import os
+                    try:
+                        os.link(image, target)
+                    except OSError:
+                        shutil.copyfile(image, target)
                 content = sample[label_key].encode('utf-8')
                 (labels / image.with_suffix('.txt').name).write_bytes(content)
                 rows.append((f'./images/{part}/{image.name}', sample['image_sha256'], hashlib.sha256(content).hexdigest()))
@@ -456,51 +440,30 @@ def write_detection_dataset(run, dataset, split, *, feeder=False, purpose='train
     return folder / 'dataset.yaml'
 
 
-def prepare_dataset(name, *, dataset_name='jasne_v1', dataset_version=None, feeder=False, validation_fold=None, annotated_only=False):
-    """Przygotuj trening z konkretnej wersji wybranego zbioru."""
-    if not re.fullmatch(r'[a-zA-Z0-9][a-zA-Z0-9_-]*', name):
-        raise ValueError('Nazwa eksperymentu może zawierać litery, cyfry, myślniki i podkreślenia.')
-    root = settings.ROOT / ('results/feeder_detection/training' if feeder else 'results/training')
-    run = root / name
-    if run.exists():
-        raise FileExistsError(f'{run}: wybierz nową nazwę albo wznów istniejący trening.')
-    dataset = load_dataset(dataset_name, dataset_version)
-    split = training_split(dataset_name, dataset['version'])
-    if feeder and annotated_only:
-        split = {part: [ident for ident in ids if any(sample.get('feeder_label') is not None
-                      for sample in dataset['samples'][ident])] for part, ids in split.items()}
-        validate_split(split, dataset['recording_metadata'])
-    if validation_fold is not None:
-        if feeder:
-            raise ValueError('Rotacja kojców dotyczy osobnego notebooka walidacji krzyżowej świń.')
-        split = cross_validation_splits(dataset_name, dataset['version'])[validation_fold]
-    root.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=root) as tmp:
-        stage = Path(tmp)
-        write_detection_dataset(stage, dataset, split, feeder=feeder)
-        config = dataset_config(run / 'dataset', split, 'feeder' if feeder else settings.CLASS_NAME)
-        (stage / 'dataset/dataset.yaml').write_text(yaml.safe_dump(config, sort_keys=False), encoding='utf-8')
-        run.mkdir()
-        (stage / 'dataset').rename(run / 'dataset')
-    return run
+def prepare_dataset(dataset, **options):
+    """Zgodny punkt dostępu do publicznego przygotowania wejścia."""
+    from .ml import prepare_dataset as prepare
+    return prepare(dataset, **options)
 
 
 @contextmanager
-def selected_dataset(dataset_name, dataset_version, part, *, feeder=False):
-    """Tymczasowy zbiór do oceny lub predykcji na zapisanych klatkach."""
+def selected_dataset(dataset_name, dataset_version=None, part='val', *, feeder=False):
+    """Współdziel przygotowaną część do oceny, także dla historycznego wywołania."""
+    from .ml import prepare_dataset
     if part not in ('val', 'test'):
         raise ValueError('Wybierz val albo test.')
-    dataset = load_dataset(dataset_name, dataset_version)
-    if not dataset['recordings'][part]:
+    item = load_dataset(dataset_name, dataset_version)
+    if not item['recordings'][part]:
         raise ValueError(f'{dataset_name}: brak części {part}.')
-    split = {key: dataset['recordings'][key] if key == part else [] for key in SPLIT_LABELS}
-    with TemporaryDirectory() as tmp:
-        run = Path(tmp)
-        write_detection_dataset(run, dataset, split, feeder=feeder, purpose='evaluation')
-        yield run
+    split = {key: item['recordings'][key] if key == part else [] for key in SPLIT_LABELS}
+    dataset = Dataset(dict(item, purpose='evaluation'), 'feeder' if feeder else 'pig', split)
+    yield prepare_dataset(dataset).parent.parent
 
 
 def detection_folder(run):
+    reference = Path(run) / 'dataset_ref.json'
+    if reference.is_file():
+        return restore_dataset_reference(json.loads(reference.read_text(encoding='utf-8'))) / 'dataset'
     folder = Path(run) / 'dataset'
     if folder.is_dir() or not (Path(run) / 'checkpoint_config.json').is_file():
         return folder
@@ -555,7 +518,11 @@ def verify_dataset(run):
     config = yaml.safe_load(path.read_text(encoding='utf-8'))
     if isinstance(config, dict) and isinstance(config.get('path'), str):
         config['path'] = str(Path(config['path']).resolve())
-    if config != dataset_config(folder, split, snapshot.get('class_name', settings.CLASS_NAME)):
+    expected = dataset_config(folder, split, snapshot.get('class_name', settings.CLASS_NAME))
+    for key in ('train', 'val'):
+        if key not in config and expected.get(key) is None:
+            expected.pop(key, None)
+    if config != expected:
         raise ValueError(f'Zmieniono konfigurację zbioru: {path}')
     for part, ids in split.items():
         if not ids:
@@ -617,10 +584,10 @@ def detection_subset(run, dataset, split, images, *, feeder=False):
 class Dataset:
     """Widok jednej zapisanej wersji i konkretnego podziału danych."""
 
-    def __init__(self, item, task=None, split=None, train_images=None):
+    def __init__(self, item, task=None, split=None, train_images=None, *, prepare_splits=None):
         self._item = item
         self.name = item['name']
-        self.version = item['version']
+        self.version = item.get('version')
         self.task = task or item.get('task', 'pig')
         if self.task not in ('pig', 'feeder'):
             raise ValueError(self.task)
@@ -629,6 +596,14 @@ class Dataset:
                              any(s.get(self.label) is not None for s in item['samples'][i])]
                       for part, ids in (split or item['recordings']).items()}
         self.train_images = train_images
+        self.prepare_splits = None
+        if prepare_splits is not None:
+            if isinstance(prepare_splits, str):
+                raise ValueError('prepare_splits musi być listą części train, val, test.')
+            parts = tuple(prepare_splits)
+            if not parts or len(set(parts)) != len(parts) or set(parts) - self.split.keys():
+                raise ValueError('Nieprawidłowe prepare_splits.')
+            self.prepare_splits = tuple(part for part in self.split if part in parts)
         self._selected = set(train_images) if train_images is not None else None
         self.identity = dict(task=self.task, **dataset_reference(item), split=self.split,
                              purpose=item['purpose'], dataset_sha256={
@@ -694,25 +669,36 @@ class Dataset:
 
     def create_yaml(self):
         from filelock import FileLock
-        if self._item.get('historical_run') and self.split == self._item['recordings'] and self._selected is None:
+        if self.prepare_splits is None and self._item.get('historical_run') and self.split == self._item['recordings'] and self._selected is None:
             return verify_dataset(settings.ROOT / 'results' / self._item['historical_run'])
-        key = hashlib.sha256(json.dumps(self.identity, sort_keys=True).encode()).hexdigest()
-        root = settings.ROOT / 'results/cache/detection'
+        prepared_split = {part: ids if self.prepare_splits is None or part in self.prepare_splits else []
+                          for part, ids in self.split.items()}
+        if self._selected is not None:
+            selected_ids = {ident for ident, _ in self._rows('train')}
+            prepared_split['train'] = [ident for ident in prepared_split['train'] if ident in selected_ids]
+        root = settings.DATA / 'datasets'
         root.mkdir(parents=True, exist_ok=True)
-        run = root / key
-        with FileLock(root / (key + '.lock')):
-            if not run.exists() or any(not p.is_file() for p in (run / 'dataset/images').glob('*/*')):
-                for part in self.split:
-                    self.get_images(part)
-            if not run.exists():
+        run = root / (getattr(self, '_storage_name', None) or prepared_name(self.name, self.task, self.identity))
+        if self.prepare_splits is not None and not getattr(self, '_storage_name', None):
+            run = run / 'inputs' / '_'.join(self.prepare_splits)
+        locks = root / '.locks'
+        locks.mkdir(exist_ok=True)
+        lock_key = hashlib.sha256(run.relative_to(root).as_posix().encode()).hexdigest()
+        with FileLock(locks / (lock_key + '.lock')):
+            if not (run / 'dataset').exists() or any(not p.is_file() for p in (run / 'dataset/images').glob('*/*')):
+                for part, ids in prepared_split.items():
+                    if ids:
+                        self.get_images(part)
+            if not (run / 'dataset').exists():
                 item = dict(self._item, samples=dict(self._item['samples']))
-                split = dict(self.split)
+                split = dict(prepared_split)
                 if self._selected is not None:
                     for ident in split['train']:
                         item['samples'][ident] = [s for i, s in self._rows('train') if i == ident]
                     split['train'] = [i for i in split['train'] if item['samples'][i]]
-                validate_split(split, item['recording_metadata'], purpose=item['purpose'])
-                conflicts = leakage_warnings(split, item['recording_metadata'])
+                checked_split = split if self.prepare_splits is None else self.split
+                validate_split(checked_split, item['recording_metadata'], purpose=item['purpose'])
+                conflicts = leakage_warnings(checked_split, item['recording_metadata'])
                 if conflicts:
                     raise ValueError(conflicts[0])
                 with TemporaryDirectory(dir=root) as tmp:
@@ -720,11 +706,18 @@ class Dataset:
                     data = write_detection_dataset(stage, item, split, feeder=self.task == 'feeder', purpose=item['purpose'])
                     config = dataset_config(run / 'dataset', split, 'feeder' if self.task == 'feeder' else settings.CLASS_NAME)
                     atomic_write(data, yaml.safe_dump(config, sort_keys=False))
-                    from .io import write_json
-                    write_json(stage / 'identity.json', self.identity)
-                    stage.rename(run)
+                    from .io import write_new
+                    run.mkdir(parents=True, exist_ok=True)
+                    (stage / 'dataset').rename(run / 'dataset')
+                    if self.prepare_splits is not None:
+                        definition = dict(item=self.snapshot, split=self.split, train_images=self.train_images,
+                                          task=self.task, prepare_splits=list(self.prepare_splits))
+                        write_new(run / 'definition.json', json.dumps(definition, sort_keys=True).encode())
+                    write_new(run / 'identity.json', json.dumps(self.identity, sort_keys=True).encode())
             snapshot = yaml.safe_load((run / 'dataset/experiment.yaml').read_text(encoding='utf-8'))
-            for part, ids in self.split.items():
+            if snapshot['recordings'] != prepared_split:
+                raise ValueError('Cache nie odpowiada wybranym częściom zbioru.')
+            for part, ids in prepared_split.items():
                 if not ids:
                     continue
                 rows = [(f'./images/{part}/' + Path(sample['image'].replace(chr(92), '/')).name,
@@ -817,7 +810,265 @@ def create_named_dataset(name, *, train=None, val=None, test=None, base=None, tr
         raise ValueError(task)
     item = save_dataset(name, split, targets, source=source, task=task or 'pig', purpose=purpose, sync_after=False)
     try:
-        hf.sync_dataset(item)
+        hf.sync_named_dataset(settings.DATA / 'datasets' / name)
     except Exception as exc:
         warnings.warn(f'Zbiór zapisany lokalnie. Błąd synchronizacji HF: {exc}')
     return Dataset(item, task)
+
+
+def dataset_aliases():
+    root = settings.DATA / 'datasets'
+    path = root / '.aliases.json'
+    aliases = json.loads(path.read_text(encoding='utf-8')) if path.is_file() else {}
+    names = aliases.setdefault('names', {})
+    contents = aliases.setdefault('contents', {})
+    # Po pobraniu na nowy komputer nazwy można odtworzyć z jawnych manifestów.
+    for source in root.glob('**/source.json'):
+        item = json.loads(source.read_text(encoding='utf-8'))
+        names.setdefault(item['name'], source.parent.relative_to(root).as_posix())
+    for source in root.glob('**/identity.json'):
+        definition = source.parent / 'definition.json'
+        if definition.is_file() and json.loads(definition.read_text(encoding='utf-8')).get('prepare_splits') is not None:
+            continue
+        identity = json.loads(source.read_text(encoding='utf-8'))
+        if identity.get('task') not in ('pig', 'feeder'):
+            continue
+        content = {field: identity.get(field) for field in ('task', 'split', 'dataset_sha256')}
+        signature = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+        contents.setdefault(signature, source.parent.relative_to(root).as_posix())
+    return aliases
+
+
+def prepared_name(name, task, identity):
+    """Czytelna lokalizacja wejścia. Skróty dawnych katalogów pozostają w mapie."""
+    key = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:16]
+    registry = dataset_aliases()
+    content = {field: identity.get(field) for field in ('task', 'split', 'dataset_sha256')}
+    signature = hashlib.sha256(json.dumps(content, sort_keys=True).encode()).hexdigest()
+    if signature in registry.get('contents', {}):
+        return registry['contents'][signature]
+    aliases = registry.get('names', {})
+    old = f'{name}__{task}_{key}'
+    if old in aliases:
+        return aliases[old]
+    name = aliases.get(name, name)
+    source = settings.DATA / 'datasets' / name / 'source.json'
+    source_task = 'pig'
+    if source.is_file():
+        base = json.loads(source.read_text(encoding='utf-8'))
+        source_task = base.get('task', 'pig')
+        split = identity.get('split', {})
+        if identity.get('train_images') is not None:
+            count = len(identity['train_images'])
+            name += f'/podzbiory/train_{count}_zdjec'
+        elif split and split != base['recordings']:
+            held = '_'.join(split.get('val', [])) or '_'.join(split.get('test', []))
+            name += '/podzialy/' + (held or 'train')
+    return name + ('/pasniki' if task == 'feeder' and source_task != 'feeder' else '')
+
+
+def seal_dataset(folder, identity):
+    """Utrwal zawartość przygotowanego wejścia. Kolejne odczyty tylko ją sprawdzają."""
+    from filelock import FileLock
+    from .io import write_new
+    folder = Path(folder)
+    with FileLock(folder / '.seal.lock'):
+        paths = [p for p in folder.rglob('*')
+                 if not any((folder / parent / 'prepared.json').is_file() or (folder / parent / 'source.json').is_file()
+                            for parent in p.relative_to(folder).parents if parent != Path('.'))]
+        sources = {p.relative_to(folder).as_posix(): p.resolve().relative_to(settings.ROOT).as_posix()
+                   for p in paths if p.is_symlink() and p.is_file()}
+        if sources:
+            source_file = folder / 'image_sources.json'
+            write_new(source_file, json.dumps(sources, sort_keys=True).encode())
+            if source_file not in paths:
+                paths.append(source_file)
+        files = {}
+        for path in sorted(paths):
+            if not path.is_file() or path.name.startswith('.') or path.name in {'prepared.json'} or path.suffix == '.cache':
+                continue
+            if path.name == 'dataset.yaml':
+                config = yaml.safe_load(path.read_text(encoding='utf-8'))
+                config.pop('path', None)
+                checksum = hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+            else:
+                checksum = digest(path)
+            files[path.relative_to(folder).as_posix()] = checksum
+        receipt = dict(identity=identity, files=files)
+        content = json.dumps(receipt, sort_keys=True, ensure_ascii=False).encode()
+        write_new(folder / 'prepared.json', content)
+        return receipt
+
+
+def dataset_reference_file(folder):
+    folder = Path(folder)
+    receipt = folder / 'prepared.json'
+    reference = dict(name=folder.relative_to(settings.DATA / 'datasets').as_posix(), sha256=digest(receipt))
+    definition = folder / 'definition.json'
+    if definition.is_file():
+        saved = json.loads(definition.read_text(encoding='utf-8'))
+        if saved.get('prepare_splits') is not None:
+            reference.update(dataset_name=saved['item']['name'], dataset_version=saved['item'].get('version'),
+                             identity=json.loads(receipt.read_text(encoding='utf-8'))['identity'],
+                             prepare_splits=saved['prepare_splits'])
+    return reference
+
+
+def restore_dataset_reference(reference):
+    from . import huggingface as hf
+    name = hf.relative_path(reference['name'])
+    alias = dataset_aliases().get('references', {}).get(name)
+    if alias:
+        if reference['sha256'] != alias['sha256']:
+            raise ValueError(f'{name}: niezgodna historyczna referencja.')
+        reference = alias['reference']
+        name = reference['name']
+    folder = settings.DATA / 'datasets' / name
+    if reference.get('prepare_splits') is not None:
+        from .ml import load_dataset, prepare_dataset
+        dataset = load_dataset(reference['dataset_name'], task=reference['identity']['task'],
+                               version=reference['dataset_version'], identity=reference['identity'],
+                               prepare_splits=reference['prepare_splits'])
+        dataset._storage_name = name
+        prepare_dataset(dataset)
+        if digest(folder / 'prepared.json') != reference['sha256']:
+            raise ValueError(f'{name}: niezgodna referencja przygotowanego wejścia.')
+        return folder
+    if not (folder / 'prepared.json').is_file():
+        hf.download_named_dataset(name)
+    if digest(folder / 'prepared.json') != reference['sha256']:
+        raise ValueError(f'{name}: zbiór zmienił się. Użyj nowej nazwy.')
+    saved = json.loads((folder / 'prepared.json').read_text(encoding='utf-8'))
+    if any(not (folder / hf.relative_path(relative)).is_file() for relative in saved['files']):
+        hf.download_named_dataset(name)
+    seal_dataset(folder, saved['identity'])
+    return folder
+
+
+def migrate_datasets():
+    """Przenieś stare wejścia dopiero po porównaniu list, obrazów i etykiet."""
+    from .io import write_json, write_new
+    from .ml import prepare_dataset
+    root = settings.DATA / 'datasets'
+    root.mkdir(parents=True, exist_ok=True)
+    report_path = root / '.migration.json'
+    report = json.loads(report_path.read_text(encoding='utf-8')) if report_path.is_file() else []
+    # Katalog historyczny pozostaje archiwum. Nowy zapis nie dopisuje wersji.
+    for name, items in dataset_catalog().items():
+        item = items[0]
+        folder = root / name
+        folder.mkdir(exist_ok=True)
+        if not (folder / 'source.json').is_file():
+            write_new(folder / 'source.json', json.dumps(item, ensure_ascii=False, indent=2).encode())
+    markers = sorted((settings.ROOT / 'results').glob('**/dataset/experiment.yaml'))
+    for marker in markers:
+        old = marker.parent
+        if old.is_symlink():
+            continue
+        run = old.parent
+        data = historical_dataset(run)
+        item = data.snapshot
+        item.pop('historical_run', None)
+        for samples in item['samples'].values():
+            for sample in samples:
+                image = settings.ROOT / sample['image']
+                original = settings.DATA / 'frames' / image.stem.split('_F')[0] / image.name
+                if original.is_file() and digest(original) == sample['image_sha256']:
+                    sample['image'] = original.relative_to(settings.ROOT).as_posix()
+        snapshot = yaml.safe_load(marker.read_text(encoding='utf-8'))
+        name = snapshot.get('dataset_name') or f'detekcja_historyczna/{run.name}'
+        item['name'] = name
+        dataset = Dataset(item, snapshot.get('class_name', 'pig'))
+        new = prepare_dataset(dataset).parent
+        for part in ('train', 'val', 'test'):
+            listing = old / f'{part}.txt'
+            if not listing.is_file():
+                continue
+            old_entries = listing.read_text(encoding='utf-8').splitlines()
+            new_entries = (new / f'{part}.txt').read_text(encoding='utf-8').splitlines()
+            if old_entries != new_entries:
+                raise ValueError(f'{run}: zmieniona lista próbek {part}.')
+            for entry in old_entries:
+                if digest(old / entry) != digest(new / entry):
+                    raise ValueError(f'{run}: obraz niezgodny.')
+                label = Path('labels') / part / Path(entry).with_suffix('.txt').name
+                if digest(old / label) != digest(new / label):
+                    raise ValueError(f'{run}: etykiety niezgodne.')
+        reference = dataset_reference_file(new.parent)
+        write_json(run / 'dataset_ref.json', reference)
+        # Tylko sprawdzona kopia przygotowanego wejścia. Oryginały są w data/frames.
+        shutil.rmtree(old)
+        old.symlink_to(new, target_is_directory=True)
+        report.append(dict(source=str(old), destination=str(new), verified=True))
+    # Zamrożone przypadki i starsze eksporty zachowują kompatybilne odnośniki.
+    for source in sorted((settings.ROOT / 'results/frozen/eating').glob('*/v*.json')):
+        if source.is_symlink():
+            continue
+        destination = root / f'{source.parent.name}__legacy_{source.stem}' / 'cases.json'
+        destination.parent.mkdir(exist_ok=True)
+        write_new(destination, source.read_bytes())
+        if digest(source) != digest(destination):
+            raise ValueError(source)
+        source.unlink()
+        source.symlink_to(destination)
+        report.append(dict(source=str(source), destination=str(destination), verified=True))
+    for source in sorted((settings.ROOT / 'results/eating_classification/datasets').glob('*')):
+        if source.is_symlink() or not (source / 'manifest.json').is_file():
+            continue
+        destination = root / source.name
+        if destination.exists():
+            raise FileExistsError(destination)
+        checksums = {p.relative_to(source).as_posix(): digest(p) for p in source.rglob('*') if p.is_file()}
+        source.rename(destination)
+        if any(digest(destination / name) != checksum for name, checksum in checksums.items()):
+            destination.rename(source)
+            raise ValueError('Migracja eksportu nie odtwarza sum plików.')
+        source.symlink_to(destination, target_is_directory=True)
+        report.append(dict(source=str(source), destination=str(destination), verified=True))
+    candidates = list((settings.ROOT / 'results/eating_classification').glob('*/*/datasets'))
+    candidates += list((settings.ROOT / 'results/cache/eating/inputs').glob('*'))
+    candidates += list((settings.ROOT / 'results/learning_curves').glob('*/*/images'))
+    for source in candidates:
+        if source.is_symlink() or not source.is_dir():
+            continue
+        checksums = {p.relative_to(source).as_posix(): digest(p) for p in source.rglob('*') if p.is_file()}
+        signature = hashlib.sha256(json.dumps(checksums, sort_keys=True).encode()).hexdigest()[:16]
+        destination = root / f'legacy_{source.parent.name}_{source.name[:24]}_{signature}'
+        if destination.exists():
+            if any(not (destination / name).is_file() or digest(destination / name) != checksum
+                   for name, checksum in checksums.items()):
+                raise ValueError(f'Konflikt migracji {source}')
+            shutil.rmtree(source)
+        else:
+            source.rename(destination)
+            if any(digest(destination / name) != checksum for name, checksum in checksums.items()):
+                destination.rename(source)
+                raise ValueError(f'Niezgodna migracja {source}')
+        source.symlink_to(destination, target_is_directory=True)
+        report.append(dict(source=str(source), destination=str(destination), verified=True))
+    cache = settings.ROOT / 'results/cache/eating/crops'
+    destination = settings.DATA / 'cache/eating/crops'
+    if cache.is_dir() and not cache.is_symlink() and not destination.exists():
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        cache.rename(destination)
+        cache.symlink_to(destination, target_is_directory=True)
+    # Identyczne przygotowane obrazy współdzielą zawartość na lokalnym dysku.
+    import os
+    shared = {}
+    images = list(root.rglob('*')) + list((settings.DATA / 'cache/eating/crops').rglob('*'))
+    for path in images:
+        if path.is_file() and not path.is_symlink() and path.suffix.lower() in {'.png', '.jpg', '.jpeg'}:
+            checksum = digest(path)
+            first = shared.setdefault(checksum, path)
+            if first != path and not os.path.samefile(first, path):
+                pending = path.with_name('.' + path.name + '.deduplicate')
+                try:
+                    os.link(first, pending)
+                except OSError:
+                    continue
+                if digest(pending) != checksum:
+                    pending.unlink()
+                    raise ValueError(path)
+                os.replace(pending, path)
+    write_json(root / '.migration.json', report)
+    return report

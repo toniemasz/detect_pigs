@@ -1,4 +1,6 @@
 """Synchronizacja danych i wyników detect_pigs z prywatnym Hugging Face Dataset."""
+from contextlib import contextmanager
+from contextvars import ContextVar
 import hashlib
 import json
 import os
@@ -20,6 +22,7 @@ BRANCH = 'main'
 ROOT = Path(__file__).resolve().parents[1]
 REPORT = ROOT / 'data' / 'hf_structure.json'
 STATUS_REPORT = ROOT / 'data' / 'hf_data_status.json'
+_READ_ONLY_DATASETS = ContextVar('read_only_datasets', default=False)
 RESULT_FILES = {
     'best.pt', 'last.pt', 'results.csv', 'args.yaml', 'model.yaml',
     'config.yaml', 'dataset.yaml', 'experiment.yaml', 'experiment.json',
@@ -80,7 +83,7 @@ def is_result(value):
     if path.parent.name == 'artifacts':
         return True
     if re.fullmatch(r'(?:results|confusion_matrix(?:_normalized)?|(?:Box|Mask|Pose)?[FPR0-9]+_curve|labels(?:_correlogram)?)\.png'
-                    r'|(?:prediction_\d+|(?:train|val)_batch\d+(?:_labels|_pred)?)\.jpg', path.name):
+                    r'|(?:labels(?:_correlogram)?|prediction_\d+|(?:train|val)_batch\d+(?:_labels|_pred)?)\.jpg', path.name):
         return True
     if path.suffix == '.pt':
         return path.parent.name == 'weights' and path.name in {'best.pt', 'last.pt'}
@@ -96,6 +99,19 @@ def relative_path(value):
 
 
 def same_file(path, remote):
+    if path.name == 'dataset.yaml' and 'datasets' in path.parts:
+        import yaml
+        config = yaml.safe_load(path.read_text(encoding='utf-8'))
+        if isinstance(config, dict):
+            config['path'] = '.'
+            content = yaml.safe_dump(config, sort_keys=False).encode()
+            if len(content) == remote.size:
+                lfs = getattr(remote, 'lfs', None)
+                expected = (lfs.get('sha256') if isinstance(lfs, dict) else lfs.sha256) if lfs is not None else None
+                checksum = (hashlib.sha256(content).hexdigest() if lfs is not None
+                            else hashlib.sha1(f'blob {len(content)}\0'.encode() + content).hexdigest())
+                if checksum == (expected if lfs is not None else remote.blob_id):
+                    return True
     if path.stat().st_size != remote.size:
         return False
     lfs = getattr(remote, 'lfs', None)
@@ -113,6 +129,8 @@ def is_data(value):
     parts = PurePosixPath(value).parts
     if len(parts) < 2:
         return False
+    if parts[0] == 'datasets':
+        return len(parts) >= 3 and not any(p.startswith('.') for p in parts) and Path(value).suffix != '.cache'
     if parts[0] == 'metadata':
         return len(parts) == 2 and parts[1] in {
             'recordings.json', 'datasets.json', 'migration.json',
@@ -148,7 +166,7 @@ def is_data(value):
 def local_data_files(data_root):
     root = Path(data_root).resolve(strict=True)
     files, excluded, archives = {}, [], []
-    for name in ('frames', 'metadata', 'imports', 'exports'):
+    for name in ('frames', 'metadata', 'imports', 'exports', 'datasets'):
         folder = root / name
         if folder.is_symlink():
             raise ValueError(f'Dowiązanie w katalogu danych: {folder}')
@@ -235,16 +253,23 @@ def download_missing_data(root, names, revision):
     _download({name: files[name] for name in missing}, sha, root)
 
 
-def restore_case_manifest(root, identity, revision):
-    path = frozen_manifest_path(identity['manifest'])
-    sha, files = remote_files(revision)
-    name = 'results/' + path
-    _download({name: files[name]}, sha, root / 'results', prefix='results/')
-    manifest = root / name
+def restore_case_manifest(root, identity, revision, *, sources=True):
+    reference = identity['manifest']
+    if reference.startswith('data/datasets/'):
+        name = relative_path(reference).removeprefix('data/')
+        manifest = root / reference
+        sha, files = remote_files(revision)
+        _download({name: files[name]}, sha, root / 'data')
+    else:
+        path = frozen_manifest_path(reference)
+        sha, files = remote_files(revision)
+        name = 'results/' + path
+        _download({name: files[name]}, sha, root / 'results', prefix='results/')
+        manifest = root / name
     if digest(manifest) != identity['dataset_sha256']:
         raise ValueError('Zmieniony manifest klasyfikacji.')
     missing = {}
-    for case in json.loads(manifest.read_text(encoding='utf-8'))['cases']:
+    for case in json.loads(manifest.read_text(encoding='utf-8'))['cases'] if sources else []:
         source = relative_path(case['source'])
         if (root / source).is_file():
             continue
@@ -341,7 +366,7 @@ def download_data(data_root=None, *, revision=BRANCH, recordings=None,
     if isinstance(folders, str):
         folders = (folders,)
     folders = set(folders)
-    if not folders or folders - {'frames', 'metadata', 'imports'}:
+    if not folders or folders - {'frames', 'metadata', 'imports', 'datasets'}:
         raise ValueError('Wybierz katalogi: frames, metadata, imports.')
     if isinstance(recordings, str):
         recordings = [recordings]
@@ -358,7 +383,38 @@ def download_data(data_root=None, *, revision=BRANCH, recordings=None,
     destination = _download(files, sha, root, overwrite=overwrite)
     if 'metadata/datasets.json' in files:
         _record_catalog(destination, sha)
+    if 'datasets' in folders:
+        for receipt in (root / 'datasets').glob('**/prepared.json'):
+            _restore_dataset_files(receipt.parent, root, sha)
     return destination
+
+
+def refresh_dataset_catalog(*, revision=BRANCH):
+    """Odśwież katalog nawet w cache; pobierz definicje, bez zdjęć i eksportów."""
+    from configs import settings
+    sha, remote = remote_files(revision)
+    definitions = {p: item for p, item in remote.items() if p.startswith('datasets/')
+                   and Path(p).name in {'source.json', 'definition.json'}}
+    metadata = {p: remote[p] for p in ('metadata/datasets.json', 'metadata/migration.json') if p in remote}
+    if not definitions and not metadata:
+        raise FileNotFoundError('Brak katalogu zbiorów na HF.')
+    if definitions:
+        _download(definitions, sha, settings.DATA)
+    if metadata:
+        _download(metadata, sha, settings.DATA, overwrite=True)
+    if 'metadata/datasets.json' in metadata:
+        _record_catalog(settings.DATA, sha)
+    return sha
+
+
+@contextmanager
+def read_only_datasets():
+    """Synchronizacja wyników tylko weryfikuje istniejące zbiory na HF."""
+    token = _READ_ONLY_DATASETS.set(True)
+    try:
+        yield
+    finally:
+        _READ_ONLY_DATASETS.reset(token)
 
 
 def download_results(experiment=None, *, results_root=None, revision=BRANCH, overwrite=False):
@@ -366,7 +422,16 @@ def download_results(experiment=None, *, results_root=None, revision=BRANCH, ove
     root = Path(results_root) if results_root is not None else ROOT / 'results'
     sha, remote = remote_files(revision)
     prefix = _result_prefix(experiment) if experiment is not None else 'results/'
-    files = {p: r for p, r in remote.items() if p.startswith(prefix) and is_result(p)}
+    run_prefixes = sorted({p.rsplit('/', 1)[0] + '/' for p in remote
+                           if p.startswith(prefix) and Path(p).name in {'model.yaml', 'args.yaml', 'result.json'}},
+                          key=len, reverse=True) if experiment is None else [prefix]
+
+    def selected(path):
+        scope = next((base for base in run_prefixes if path.startswith(base)), 'results/')
+        return is_result(path.removeprefix(scope))
+
+    files = {p: r for p, r in remote.items()
+             if p.startswith(prefix) and selected(p)}
     cards = {p: item for p, item in files.items() if p.endswith('/result/experiment.json') and '/experiments/' in p}
     if cards:
         _download(cards, sha, root, prefix='results/', overwrite=overwrite)
@@ -461,9 +526,14 @@ def _local_results(run, prefix):
         record = yaml.safe_load(info.read_text(encoding='utf-8')) if info.is_file() else json.loads(result.read_text(encoding='utf-8'))
         identity = (record or {}).get('data') or {}
         reference = identity.get('frozen') or identity.get('manifest')
+        if reference and reference.startswith('data/datasets/'):
+            manifest = ROOT / relative_path(reference)
+            reference = None
         if reference:
             relative = frozen_manifest_path(reference)
-            manifest = _destination(ROOT / 'results', relative)
+            manifest = (ROOT / 'results' / relative).resolve()
+            if not (manifest.is_relative_to(ROOT / 'results') or manifest.is_relative_to(ROOT / 'data/datasets')):
+                raise ValueError('Nieprawidłowa ścieżka manifestu.')
             if digest(manifest) != (identity.get('frozen_sha256') or identity['dataset_sha256']):
                 raise ValueError(f'{manifest}: niezgodna wersja przypadków.')
             files['results/' + relative] = manifest
@@ -478,6 +548,8 @@ def _local_results(run, prefix):
 
 def upload_results(run, experiment, *, dry_run=True, replace=(), expected_revision=None, overwrite=False):
     """Wyślij wyniki bez obrazów, cache i kopii zbiorów. replace: ścieżki w repozytorium."""
+    if not dry_run:
+        _sync_result_dataset(run)
     prefix = _result_prefix(experiment)
     replace = {replace} if isinstance(replace, str) else set(replace)
     local = _local_results(run, prefix)
@@ -514,6 +586,8 @@ def training_status(experiment, *, revision=BRANCH):
 def upload_checkpoint(run, experiment, *, completed=False, dry_run=True, expected_revision=None,
                       previous_revision=None):
     """Wyślij spójny checkpoint po zakończeniu zapisu przez YOLO. Jeden writer na trening."""
+    if not dry_run:
+        _sync_result_dataset(run)
     prefix = _result_prefix(experiment)
     root = Path(run).resolve(strict=True)
     local = _local_results(root, prefix)
@@ -636,131 +710,83 @@ def catalog_revision(root, *, online=False):
 
 
 def sync(data_root=None, *, dry_run=True, push_only=False):
-    root = Path(data_root or ROOT / "data").resolve()
+    root = Path(data_root or ROOT / 'data').resolve()
     root.mkdir(parents=True, exist_ok=True)
-
-    state_path = root / ".hf_sync_state.json"
-
-    with FileLock(str(state_path) + ".lock", timeout=30):
-        state = (
-            json.loads(state_path.read_text())
-            if state_path.exists()
-            else {"repo_id": REPO_ID, "files": {}}
-        )
-
-        if state["repo_id"] != REPO_ID:
-            raise ValueError("Stan dotyczy innego repozytorium.")
-
-        previous = state["files"]
-
+    state_path = root / '.hf_sync_state.json'
+    with FileLock(str(state_path) + '.lock', timeout=30):
+        state = (json.loads(state_path.read_text()) if state_path.exists()
+                 else {'repo_id': REPO_ID, 'files': {}})
+        if state['repo_id'] != REPO_ID:
+            raise ValueError('Stan dotyczy innego repozytorium.')
+        previous = state['files']
+        from .datasets import seal_dataset
+        for receipt in (root / 'datasets').glob('**/prepared.json'):
+            saved = json.loads(receipt.read_text(encoding='utf-8'))
+            seal_dataset(receipt.parent, saved['identity'])
         local, _, _ = local_data_files(root)
         revision, remote = remote_files()
-        remote = {
-            name: item
-            for name, item in remote.items()
-            if is_data(name)
-        }
-
-        upload = {}
-        download = {}
-        conflicts = []
+        remote = {name: item for name, item in remote.items() if is_data(name)}
+        upload, download, conflicts = {}, {}, []
         identical = 0
-
-        for name in sorted(local.keys() | remote.keys()):
-            source = local.get(name)
-            target = remote.get(name)
-            old = previous.get(name)
-
-            if source is not None and target is not None:
-                if same_file(source, target):
-                    identical += 1
-                    continue
-
-                if old is None:
+        with _portable_data_files(local) as portable:
+            for name in sorted(portable.keys() | remote.keys()):
+                source, target, old = portable.get(name), remote.get(name), previous.get(name)
+                if source is not None and target is not None:
+                    if same_file(source, target):
+                        identical += 1
+                        continue
+                    if name.startswith('datasets/') or old is None:
+                        conflicts.append(name)
+                        continue
+                    local_changed = digest(source) != old['local']
+                    remote_changed = target.blob_id != old['remote']
+                    if local_changed and not remote_changed:
+                        upload[name] = source
+                    elif remote_changed and not local_changed:
+                        download[name] = target
+                    else:
+                        conflicts.append(name)
+                elif old is not None:
                     conflicts.append(name)
-                    continue
-
-                local_changed = digest(source) != old["local"]
-                remote_changed = target.blob_id != old["remote"]
-
-                if local_changed and not remote_changed:
+                elif source is not None:
                     upload[name] = source
-                elif remote_changed and not local_changed:
+                elif target is not None:
                     download[name] = target
-                else:
-                    conflicts.append(name)
-
-            elif old is not None:
-                conflicts.append(name)
-
-            elif source is not None:
-                upload[name] = source
-
-            elif target is not None:
-                download[name] = target
-
-        report = {
-            "revision": revision,
-            "identical": identical,
-            "upload": sorted(upload),
-            "download": sorted(download),
-            "conflicts": conflicts,
-        }
-
-        if dry_run:
-            return report
-
-        if conflicts:
-            raise RuntimeError(
-                "Konflikty synchronizacji:\n" + "\n".join(conflicts)
-            )
-
-        if push_only and download:
-            raise RuntimeError(
-                'Wykryto zmiany zdalne. Najpierw sprawdź raport hf.sync().'
-            )
-
-        if upload:
-            result = _publish(
-                upload,
-                remote,
-                revision,
-                dry_run=False,
-                replace=set(upload) & remote.keys(),
-                expected_revision=revision,
-                message="Synchronizacja danych",
-            )
-            new_revision = result["revision"]
-        else:
+            report = dict(revision=revision, identical=identical, upload=sorted(upload),
+                          download=sorted(download), conflicts=conflicts)
+            if dry_run:
+                return report
+            if conflicts:
+                raise RuntimeError('Konflikty synchronizacji:\n' + '\n'.join(conflicts))
+            if push_only and download:
+                raise RuntimeError('Wykryto zmiany zdalne. Najpierw sprawdź raport hf.sync().')
             new_revision = revision
-
+            if upload:
+                published = _publish(upload, remote, revision, dry_run=False,
+                                     replace=set(upload) & remote.keys(), expected_revision=revision,
+                                     message='Synchronizacja danych')
+                new_revision = published['revision']
         if download:
-            _download(
-                download,
-                revision,
-                root,
-                overwrite=True,
-            )
-
+            _download(download, revision, root, overwrite=True)
+            folders = {root / name.removesuffix('/prepared.json') for name in download
+                       if name.startswith('datasets/') and name.endswith('/prepared.json')}
+            # Odbudowa jest wymagana także przy pobraniu pojedynczego brakującego pliku.
+            for receipt in (root / 'datasets').glob('**/prepared.json'):
+                prefix = receipt.parent.relative_to(root).as_posix() + '/'
+                if any(name.startswith(prefix) for name in download):
+                    folders.add(receipt.parent)
+            for folder in sorted(folders):
+                _restore_dataset_files(folder, root, revision)
         _, verified = remote_files(new_revision)
         local, _, _ = local_data_files(root)
-
-        new_state = {}
-
-        for name, path in local.items():
-            item = verified.get(name)
-
-            if item is not None and same_file(path, item):
-                new_state[name] = {
-                    "local": digest(path),
-                    "remote": item.blob_id,
-                }
-
-        write_json(state_path, {"repo_id": REPO_ID, "files": new_state})
+        with _portable_data_files(local) as portable:
+            new_state = {name: dict(local=digest(path), remote=verified[name].blob_id)
+                         for name, path in portable.items() if name in verified and same_file(path, verified[name])}
+        write_json(state_path, dict(repo_id=REPO_ID, files=new_state))
         if 'metadata/datasets.json' in new_state:
             _record_catalog(root, new_revision)
-
         return report
+
 
 def auto_sync():
     from configs.settings import HF_AUTO_SYNC
@@ -802,44 +828,53 @@ def verify_remote_sources(paths, data_root, revision=BRANCH):
 
 
 def sync_dataset(item):
-    """Opublikuj tylko nowy wpis katalogu i jego obrazy, zachowując wpisy innych autorów."""
-    from tempfile import TemporaryDirectory
-    key = 'metadata/datasets.json'
-    sha, remote = remote_files()
-    with TemporaryDirectory() as tmp:
-        folder = Path(tmp)
-        catalog = {}
-        if key in remote:
-            _download({key: remote[key]}, sha, folder)
-            catalog = json.loads((folder / key).read_text(encoding='utf-8'))
-        versions = catalog.setdefault(item['name'], [])
-        if versions and versions[-1] != item:
-            raise FileExistsError(f"Zajęta nazwa zbioru HF: {item['name']}")
-        if not versions:
-            versions.append(item)
-        write_json(folder / key, catalog)
-        local = {key: folder / key}
-        for samples in item['samples'].values():
-            for sample in samples:
-                name = relative_path(sample['image'].replace('\\', '/')).removeprefix('data/')
-                if not is_data(name):
-                    raise ValueError(name)
-                path = ROOT / 'data' / name
-                if digest(path) != sample['image_sha256']:
-                    raise ValueError(f'Zmieniony obraz: {name}')
-                local[name] = path
-        return _publish(local, remote, sha, dry_run=False, replace={key} & remote.keys(),
-                        expected_revision=sha, message=f"Zbiór: {item['name']}")
+    """Zgodność ze starszym wywołaniem bez zapisu kolejnych wersji katalogu."""
+    folder = ROOT / 'data/datasets' / relative_path(item['name'])
+    if not (folder / 'source.json').is_file():
+        raise FileNotFoundError(f'{folder}: najpierw zapisz nazwany zbiór lub wykonaj migrację.')
+    return sync_named_dataset(folder)
 
 
-def remote_result_key(name):
-    _, files = remote_files()
+def remote_result_key(name, *, group=None, task=None):
+    """Rozwiązuj nazwę w zakresie grupy/zadania, bez wybierania pierwszego trafienia."""
+    name = relative_path(name)
+    from .ml import ROOT as results_root, TRAINING_FOLDERS, _path_group, _read, _result_group
+    group = _result_group(group)
+    if task is not None and task not in TRAINING_FOLDERS:
+        raise ValueError('Wybierz task: pig, feeder lub eating.')
+    sha, files = remote_files()
     keys = {p.removeprefix('results/').rsplit('/', 1)[0] for p in files
             if p.startswith('results/') and Path(p).name in {'model.yaml', 'args.yaml', 'result.json'}}
-    cards = [p.rsplit('/', 1)[0].removeprefix('results/') for p in files
+    cards = {p.rsplit('/', 1)[0].removeprefix('results/') for p in files
              if p.startswith('results/experiments/') and p.endswith('/result/experiment.json')
-             and (p.startswith('results/experiments/' + name + '.v') or p == 'results/' + name + '/experiment.json')]
-    matches = sorted(k for k in keys if k == name or Path(k).name == name) or cards
+             and (Path(p).parent.parent.name.startswith(name + '.v') or p == 'results/' + name + '/experiment.json')}
+
+    candidates = {k for k in keys if k == name or Path(k).name == name} | cards
+    matches = sorted(candidates)
+    if group is not None or task is not None:
+        # Stare runs/ i karty analiz nie kodują zadania w ścieżce. Czytamy tylko
+        # metadane kandydatów, nigdy wagi ani dataset, również dla takich wyników.
+        from tempfile import TemporaryDirectory
+        metadata = {f'results/{key}/{marker}': files[f'results/{key}/{marker}']
+                    for key in candidates for marker in ('result.json', 'experiment.json', 'model.yaml', 'checkpoint_config.json')
+                    if f'results/{key}/{marker}' in files}
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            if metadata:
+                _download(metadata, sha, folder, prefix='results/')
+            matches = []
+            for key in sorted(candidates):
+                run = folder / key
+                card = _read(run / 'result.json') or _read(run / 'experiment.json')
+                config = _read(run / 'model.yaml')
+                checkpoint = _read(run / 'checkpoint_config.json')
+                stored_group = (card['group'] if 'group' in card else checkpoint['group'] if 'group' in checkpoint
+                                else _path_group(results_root / key) or config.get('group'))
+                stored_task = (card.get('data') or config.get('data') or {}).get('task') or config.get('task')
+                if stored_task not in TRAINING_FOLDERS:
+                    stored_task = next((t for t, base in TRAINING_FOLDERS.items() if key.startswith(base + '/')), None)
+                if (group is None or stored_group == group) and (task is None or stored_task == task):
+                    matches.append(key)
     if len(matches) != 1:
         raise ValueError(f'{name}: znalezione wyniki HF: {matches}')
     return matches[0]
@@ -905,3 +940,173 @@ def sync_protocol(manifest):
     sha, remote = remote_files()
     return _publish({key: manifest}, remote, sha, dry_run=False, replace=(), expected_revision=sha,
                     message=f'Przypadki klasyfikacji: {manifest.parent.name}')
+
+
+@contextmanager
+def _portable_data_files(files):
+    """Ścieżka YOLO jest lokalna. Repozytorium przechowuje przenośny YAML."""
+    from tempfile import TemporaryDirectory
+    import yaml
+    with TemporaryDirectory() as tmp:
+        portable = dict(files)
+        for name, path in files.items():
+            if name.startswith('datasets/') and path.name == 'dataset.yaml':
+                config = yaml.safe_load(path.read_text(encoding='utf-8'))
+                config['path'] = '.'
+                target = Path(tmp) / (hashlib.sha256(name.encode()).hexdigest() + '.yaml')
+                target.write_text(yaml.safe_dump(config, sort_keys=False), encoding='utf-8')
+                portable[name] = target
+        yield portable
+
+
+def _named_dataset_files(folder):
+    folder = Path(folder)
+    prefix = 'datasets/' + relative_path(folder.relative_to(ROOT / 'data/datasets').as_posix()) + '/'
+    receipt = folder / 'prepared.json'
+    if receipt.is_file():
+        from .datasets import seal_dataset
+        saved = json.loads(receipt.read_text(encoding='utf-8'))
+        seal_dataset(folder, saved['identity'])
+        paths = [folder / relative_path(name) for name in saved['files']] + [receipt]
+    else:
+        paths = [path for path in folder.rglob('*')
+                 if not any((folder / parent / 'prepared.json').is_file() or (folder / parent / 'source.json').is_file()
+                            for parent in path.relative_to(folder).parents if parent != Path('.'))]
+    local = {prefix + path.relative_to(folder).as_posix(): path for path in paths
+             if path.is_file() and not path.is_symlink() and is_data(prefix + path.relative_to(folder).as_posix())}
+    sources = folder / 'image_sources.json'
+    if sources.is_file():
+        for relative, source in json.loads(sources.read_text(encoding='utf-8')).items():
+            source = relative_path(source)
+            if not source.startswith('data/frames/'):
+                raise ValueError(f'Nieprawidłowe źródło obrazu: {source}')
+            local.pop(prefix + relative_path(relative), None)
+            local[source.removeprefix('data/')] = ROOT / source
+    source = folder / 'source.json'
+    if source.is_file():
+        for samples in json.loads(source.read_text(encoding='utf-8'))['samples'].values():
+            for sample in samples:
+                image = relative_path(sample['image'].replace('\\', '/'))
+                if image.startswith('data/frames/'):
+                    local[image.removeprefix('data/')] = ROOT / image
+    return local
+
+
+def sync_named_dataset(folder, *, dry_run=False):
+    """Sprawdź i opublikuj wejście bez kopii zdjęć źródłowych ani podzbiorów."""
+    folder = Path(folder)
+    definition = folder / 'definition.json'
+    saved = json.loads(definition.read_text(encoding='utf-8')) if definition.is_file() else {}
+    if saved.get('prepare_splits') is not None:
+        from .ml import load_dataset
+        from .datasets import seal_dataset
+        receipt = json.loads((folder / 'prepared.json').read_text(encoding='utf-8'))
+        seal_dataset(folder, receipt['identity'])
+        dataset = load_dataset(saved['item']['name'], task=saved['task'], version=saved['item'].get('version'),
+                               identity=receipt['identity'])
+        source = ROOT / 'data/datasets' / relative_path(dataset.name)
+        manifest = next((source / name for name in ('source.json', 'definition.json') if (source / name).is_file()),
+                        ROOT / 'data/metadata/datasets.json')
+        paths = [manifest] + [path for part in saved['prepare_splits'] for path in dataset.get_images(part)]
+        report = verify_remote_sources(paths, ROOT / 'data')
+        if report['missing'] or report['different']:
+            raise RuntimeError(f'{dataset.name}: źródła zbioru nie są zgodne z HF.')
+        return dict(report, upload=[], conflicts=[])
+    local = _named_dataset_files(folder)
+    sha, remote = remote_files()
+    with _portable_data_files(local) as portable:
+        report = _publish(portable, remote, sha, dry_run=dry_run or _READ_ONLY_DATASETS.get(),
+                          replace=(), expected_revision=sha, message=f'Zbiór: {folder.name}')
+    if _READ_ONLY_DATASETS.get() and (report['upload'] or report['conflicts']):
+        raise RuntimeError(f'{folder.name}: zbiór nie jest zgodny z HF; publikowanie danych jest wyłączone.')
+    return report
+
+
+def _restore_dataset_files(folder, data_root, revision):
+    """Odbuduj lokalne ścieżki i dowiązania po pobraniu przenośnych plików."""
+    import yaml
+    from .io import atomic_write
+    sources = folder / 'image_sources.json'
+    if sources.is_file():
+        mapping = json.loads(sources.read_text(encoding='utf-8'))
+        names = [relative_path(source).removeprefix('data/') for source in mapping.values()]
+        if any(not name.startswith('frames/') for name in names):
+            raise ValueError('Nieprawidłowe źródła obrazów w zbiorze.')
+        download_missing_data(data_root, names, revision)
+        for relative, source in mapping.items():
+            target = folder / relative_path(relative)
+            original = data_root / relative_path(source).removeprefix('data/')
+            if target.is_file():
+                if digest(target) != digest(original):
+                    raise ValueError(f'Zmieniony obraz: {target}')
+                continue
+            if target.is_symlink():
+                target.unlink()
+            target = _destination(folder, relative)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                target.symlink_to(original)
+            except OSError:
+                try:
+                    os.link(original, target)
+                except OSError:
+                    shutil.copyfile(original, target)
+    config = folder / 'dataset/dataset.yaml'
+    if config.is_file():
+        data = yaml.safe_load(config.read_text(encoding='utf-8'))
+        data['path'] = str(config.parent.resolve())
+        atomic_write(config, yaml.safe_dump(data, sort_keys=False))
+    receipt = folder / 'prepared.json'
+    if receipt.is_file():
+        from .datasets import seal_dataset
+        saved = json.loads(receipt.read_text(encoding='utf-8'))
+        seal_dataset(folder, saved['identity'])
+
+
+def download_named_dataset(name, *, revision=BRANCH):
+    name = relative_path(name)
+    prefix = 'datasets/' + name + '/'
+    sha, remote = remote_files(revision)
+    # Każde zagnieżdżone wejście ma własny manifest i jest pobierane osobno.
+    children = [key.rsplit('/', 1)[0] + '/' for key in remote
+                if key.startswith(prefix) and key.rsplit('/', 1)[-1] in {'prepared.json', 'source.json'}
+                and key.rsplit('/', 1)[0] + '/' != prefix]
+    selected = {key: value for key, value in remote.items() if key.startswith(prefix) and is_data(key)
+                and not any(key.startswith(child) for child in children)}
+    folder = ROOT / 'data/datasets' / name
+    receipt = folder / 'prepared.json'
+    remote_receipt = remote.get(prefix + 'prepared.json')
+    if receipt.is_file() and remote_receipt is not None and same_file(receipt, remote_receipt):
+        # YAML jest już przepisany na ścieżkę tego komputera.
+        selected.pop(prefix + 'dataset/dataset.yaml', None)
+    _download(selected, sha, ROOT / 'data')
+    _restore_dataset_files(folder, ROOT / 'data', sha)
+    return folder
+
+
+def _sync_result_dataset(run):
+    """Synchronizuj wejście przed publikacją referencji, nigdy podczas podglądu."""
+    from .datasets import restore_dataset_reference
+    import yaml
+    root = Path(run)
+    reference = root / 'dataset_ref.json'
+    if reference.is_file():
+        folder = restore_dataset_reference(json.loads(reference.read_text(encoding='utf-8')))
+        sync_named_dataset(folder)
+    info = root / 'model.yaml'
+    result = root / 'result.json'
+    record = (yaml.safe_load(info.read_text(encoding='utf-8')) if info.is_file()
+              else json.loads(result.read_text(encoding='utf-8')) if result.is_file() else {})
+    identity = (record or {}).get('data') or {}
+    manifest = identity.get('manifest')
+    if manifest and manifest.startswith('data/datasets/'):
+        path = ROOT / relative_path(manifest)
+        if digest(path) != identity['dataset_sha256']:
+            raise ValueError('Manifest przypadków zmienił się od treningu.')
+        sync_named_dataset(path.parent)
+    exported = identity.get('export_path')
+    if exported and exported.startswith('data/datasets/'):
+        folder = ROOT / relative_path(exported)
+        if digest(folder / 'manifest.json') != identity['dataset_sha256']:
+            raise ValueError('Manifest eksportu zmienił się od treningu.')
+        sync_named_dataset(folder)

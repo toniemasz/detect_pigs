@@ -305,7 +305,7 @@ def freeze_cases(review, destination, dataset_name, dataset_version, *, validati
     if destination.is_file():
         saved = json.loads(destination.read_text(encoding='utf-8'))
         source = saved['source_dataset']
-        if (source['dataset_name'] != dataset_name or dataset_version not in (None, source['dataset_version'])
+        if (source['dataset_name'] != dataset_name or dataset_version not in (None, source.get('dataset_version'))
                 or saved['review'] != Path(review).name or saved['validation_recording'] != validation_recording):
             raise ValueError('Parametry źródła lub podziału różnią się od zapisanej wersji. Wybierz nowy manifest.')
         return destination
@@ -381,10 +381,10 @@ def classification_cases(manifest, classes='binary'):
         raise ValueError('Wybierz binary lub three_class.')
     rows = [dict(c, target=mapping[c['label']]) for c in frozen['cases']
             if c['approved'] and c['label'] in mapping]
-    if frozen['purpose'] == 'training':
+    if frozen['purpose'] == 'training' and any(c['split'] == 'train' for c in rows):
         train = {r['target'] for r in rows if r['split'] == 'train'}
         val = {r['target'] for r in rows if r['split'] == 'val'}
-        if train != set(mapping.values()) or not val or (classes == 'binary' and len(val) != 2):
+        if train != set(mapping.values()) or (len(val) > 0 and classes == 'binary' and len(val) != 2):
             raise ValueError('Sprawdź pokrycie klas w treningu i walidacji.')
     if not rows:
         raise ValueError('Brak zatwierdzonych przypadków wybranych klas.')
@@ -409,13 +409,19 @@ def prepare_input(manifest, *, size, variant, mark_target=False, train_ids=None,
         raise ValueError('Podzbiór treningowy wymaga obu klas.')
     representation = dict(version=1, size=size, variant=variant, mark_target=mark_target, classes=classes)
     identity = dict(task='eating', dataset_name=manifest.parent.name, dataset_version=manifest.stem,
-                    dataset_sha256=digest(manifest), manifest=manifest.relative_to(root).as_posix(),
+                    dataset_sha256=digest(manifest), manifest=(manifest.relative_to(settings.ROOT).as_posix() if manifest.is_relative_to(settings.DATA)
+                              else manifest.relative_to(root).as_posix()),
                     representation=representation, purpose=cases.attrs['purpose'],
                     classes=BINARY_TARGET if classes == 'binary' else {label: i for i, label in enumerate(CLASSES)})
+    if manifest.is_relative_to(settings.DATA / 'datasets'):
+        identity.pop('dataset_version', None)
     if train_ids is not None:
         identity['train_ids'] = sorted(train_ids)
     fingerprint = hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()
-    folder = root / 'cache/eating/inputs' / fingerprint
+    recipe_name = f'{variant}_{size}' + ('_target' if mark_target else '') + ('_3klasy' if classes == 'three_class' else '')
+    if train_ids is not None:
+        recipe_name += f'_train_{len(train_ids)}'
+    folder = settings.DATA / 'datasets/jedzenie/wejscia' / manifest.parent.name / recipe_name
     folder.mkdir(parents=True, exist_ok=True)
     expected = {}
     checksums = {}
@@ -429,7 +435,7 @@ def prepare_input(manifest, *, size, variant, mark_target=False, train_ids=None,
             source_hash = case['frame_sha256'] if case['video'] else case['image_sha256']
             key = [source_hash, case['pig'], case['feeder'], size, variant, mark_target, representation['version']]
             signature = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
-            cache = root / 'cache/eating/crops' / signature[:2] / signature
+            cache = settings.DATA / 'cache/eating/crops' / signature[:2] / signature
             cache.mkdir(parents=True, exist_ok=True)
             image = cache / 'crop.png'
             receipt = cache / 'sha256'
@@ -641,7 +647,7 @@ class EatingDataset:
                  classes='binary', train_ids=None, previous=None):
         self.manifest = Path(manifest)
         self.name = self.manifest.parent.name
-        self.version = self.manifest.stem
+        self.version = None if self.manifest.is_relative_to(settings.DATA / 'datasets') else self.manifest.stem
         self.task = 'eating'
         self.options = dict(size=size, variant=variant, mark_target=mark_target, classes=classes, train_ids=train_ids)
         self.previous = previous
@@ -730,13 +736,30 @@ class ExportedEatingDataset(EatingDataset):
             for path, row in zip(self._paths, self.cases.itertuples(), strict=True):
                 if row.recording_id not in self._frozen['split'][row.split] or digest(path) != row.crop_sha256[self.variant]:
                     raise ValueError(f'Niezgodna próbka: {path}')
-        return self._folder
+        from .datasets import prepared_name
+        from .io import write_json
+        destination = self._folder.resolve() if self._folder.resolve().is_relative_to(settings.DATA / 'datasets') else settings.DATA / 'datasets/jedzenie/eksporty' / self.name / self.variant
+        destination.mkdir(parents=True, exist_ok=True)
+        for path in self._paths:
+            target = destination / path.relative_to(self._folder)
+            if not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                try:
+                    os.link(path, target)
+                except OSError:
+                    import shutil
+                    shutil.copyfile(path, target)
+            if digest(target) != digest(path):
+                raise ValueError(f'Zmieniony wycinek: {target}')
+        write_new(destination / 'identity.json', json.dumps(self.identity, sort_keys=True).encode())
+        return destination
 
     @property
     def identity(self):
         frozen = self._frozen
         info = dict(task='eating', dataset_name=self.name, dataset_version=self.version, dataset_sha256=self._checksum,
-                    export_path=self.manifest.parent.relative_to(settings.ROOT / 'results').as_posix(),
+                    export_path=(self.manifest.parent.relative_to(settings.ROOT).as_posix() if self.manifest.is_relative_to(settings.DATA)
+                                 else self.manifest.parent.relative_to(settings.ROOT / 'results').as_posix()),
                     variant=self.variant, purpose=frozen.get('purpose', 'training'), split=frozen['split'],
                     counts=self.cases.split.value_counts().to_dict())
         if frozen.get('frozen'):
@@ -744,7 +767,9 @@ class ExportedEatingDataset(EatingDataset):
         return info
 
     def get_images(self, split):
-        return [p for p, part in zip(self._paths, self.cases.split, strict=True) if part == split]
+        folder = self.directory
+        return [folder / p.relative_to(self._folder)
+                for p, part in zip(self._paths, self.cases.split, strict=True) if part == split]
 
 
 def subset_cases(dataset, destination, *, train=None, val=None, test=None, train_fraction=1, seed=42):
@@ -767,7 +792,7 @@ def subset_cases(dataset, destination, *, train=None, val=None, test=None, train
     allowed = set(dataset.cases.case_id)
     cases = [row for row in frozen['cases'] if row['recording_id'] in ids and row['case_id'] in allowed]
     derived = dict(frozen, split=selection, cases=cases, purpose=purpose, pens={i: frozen['pens'][i] for i in ids},
-                   parent_manifest=dataset.manifest.relative_to(settings.ROOT / 'results').as_posix(),
+                   parent_manifest=dataset.manifest.relative_to(settings.ROOT).as_posix(),
                    parent_sha256=digest(dataset.manifest))
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=destination.parent) as tmp:
