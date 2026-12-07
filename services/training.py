@@ -44,13 +44,13 @@ def restore_training(run, *, revision=hf.BRANCH):
             dataset = load_dataset(snapshot['dataset_name'], snapshot['dataset_version'])
             split = snapshot['recordings']
             images = [line.rsplit('/', 1)[-1] for part, ids in split.items() if ids
-                      for line in (folder / f'{part}.txt').read_text().splitlines()]
+                      for line in (folder / f'{part}.txt').read_text(encoding='utf-8').splitlines()]
             hf.download_missing_data(settings.DATA, [f"frames/{name.split('_F')[0]}/{name}" for name in images], revision)
             rebuilt = stage / 'rebuilt'
             feeder = snapshot['class_name'] == 'feeder'
             if snapshot.get('subset'):
                 from .datasets import detection_subset
-                names = [Path(line).name for line in (folder / 'train.txt').read_text().splitlines()]
+                names = [Path(line).name for line in (folder / 'train.txt').read_text(encoding='utf-8').splitlines()]
                 detection_subset(rebuilt, dataset, split, names, feeder=feeder)
             else:
                 write_detection_dataset(rebuilt, dataset, split, feeder=feeder)
@@ -60,7 +60,7 @@ def restore_training(run, *, revision=hf.BRANCH):
                 raise ValueError('Lokalna wersja zbioru nie odtwarza snapshotu checkpointu.')
             verify_dataset(rebuilt)
             for part, ids in split.items():
-                if ids and (folder / f'{part}.txt').read_text() != (prepared / f'{part}.txt').read_text():
+                if ids and (folder / f'{part}.txt').read_text(encoding='utf-8') != (prepared / f'{part}.txt').read_text(encoding='utf-8'):
                     raise ValueError(f'Niezgodna lista {part}.')
             for name in ('images', 'labels'):
                 (prepared / name).rename(folder / name)
@@ -112,7 +112,7 @@ def verify_resume_checkpoint(model, run, data):
     if Path(args['save_dir']).resolve() == run.resolve() and Path(args['data']).resolve() == data.resolve():
         return
     receipt = run / '.restored.json'
-    if receipt.is_file() and json.loads(receipt.read_text())['checkpoint_sha256'] == digest(run / 'weights/last.pt'):
+    if receipt.is_file() and json.loads(receipt.read_text(encoding='utf-8'))['checkpoint_sha256'] == digest(run / 'weights/last.pt'):
         return
     raise ValueError('Checkpoint pochodzi z innego eksperymentu lub zbioru.')
 
@@ -144,7 +144,7 @@ def _lineage(source, dataset_folder):
 
 def next_mode(run):
     outcome = run / 'outcome.json'
-    if outcome.is_file() and json.loads(outcome.read_text())['status'] == 'completed':
+    if outcome.is_file() and json.loads(outcome.read_text(encoding='utf-8'))['status'] == 'completed':
         if not (run / 'weights/best.pt').is_file():
             raise FileNotFoundError(run / 'weights/best.pt')
         return None
@@ -172,7 +172,7 @@ def inspect_training(key):
         local = 'completed' if next_mode(run) is None or (run / 'completed.txt').is_file() else 'checkpoint'
         card = run / 'result.json'
         if card.is_file():
-            if json.loads(card.read_text())['status'] != 'completed':
+            if json.loads(card.read_text(encoding='utf-8'))['status'] != 'completed':
                 raise ValueError(f'{key}: niepełna karta wyniku.')
             local = 'completed'
         if selected:
@@ -184,7 +184,7 @@ def inspect_training(key):
                               for name, item in selected.items())
             if differences:
                 receipt = run / '.hf_checkpoint.json'
-                previous = json.loads(receipt.read_text()).get('revision') if receipt.is_file() else None
+                previous = json.loads(receipt.read_text(encoding='utf-8')).get('revision') if receipt.is_file() else None
                 if not previous or remote == 'completed':
                     raise RuntimeError(f'{key}: konflikt plików lokalnych i HF.')
                 _, baseline = hf.remote_files(previous)
@@ -214,7 +214,7 @@ def run_session(run, source, mode, parameters, identity, group, *, weights=None,
     with training_lock(run):
         info_path = run / 'model.yaml'
         outcome_path = run / 'outcome.json'
-        previous = json.loads(outcome_path.read_text()) if outcome_path.exists() else {}
+        previous = json.loads(outcome_path.read_text(encoding='utf-8')) if outcome_path.exists() else {}
         if previous.get('status') == 'completed':
             raise FileExistsError(f'{run}: trening został zakończony.')
         if mode == 'resume':
@@ -367,12 +367,12 @@ def last_metrics(run):
 @contextmanager
 def evaluation_dataset(data, part):
     """YOLO może zapisać cache etykiet lub naprawić JPG. Pracuj na kopii ocenianej części."""
-    config = yaml.safe_load(data.read_text())
+    config = yaml.safe_load(data.read_text(encoding='utf-8'))
     if part not in ('val', 'test') or part not in config:
         raise ValueError(f'Brak zbioru do oceny: {part}')
     folder = Path(config.get('path', data.parent))
     listing = folder / config[part]
-    images = ([folder / line for line in listing.read_text().splitlines()] if listing.is_file()
+    images = ([folder / line for line in listing.read_text(encoding='utf-8').splitlines()] if listing.is_file()
               else sorted(listing.glob('*.jpg')))
     with TemporaryDirectory() as tmp:
         stage = Path(tmp)
@@ -387,7 +387,7 @@ def evaluation_dataset(data, part):
         paths = {key: str(folder / config[key]) for key in ('train', 'val', 'test') if config.get(key)}
         paths[part] = str(image_dir)
         path = stage / 'dataset.yaml'
-        path.write_text(yaml.safe_dump({**config, **paths, 'path': tmp}))
+        path.write_text(yaml.safe_dump({**config, **paths, 'path': tmp}), encoding='utf-8')
         yield path
 
 

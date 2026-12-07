@@ -72,6 +72,15 @@ Grupę treningu ustaw przed `model.train()` przez `enable_checkpoints()`, a nast
 
 ### Przygotowanie danych i szablon pojedynczego treningu
 
+Przed notebookami na Windows przeczytaj
+[00_START_WINDOWS_NVIDIA.txt](../pipelines/treningi/00_START_WINDOWS_NVIDIA.txt).
+Instrukcja obejmuje środowisko Python, instalację PyTorch CUDA według oficjalnego selektora,
+kernel i logowanie HF. Notebooki treningu, oceny i strojenia mają domyślne `DEVICE=0`.
+Wspólny `check_device()` korzysta z wyboru urządzenia Ultralytics, pokazuje GPU/VRAM/PyTorch/CUDA
+i wykonuje małą operację GPU przed pobieraniem danych. Brak lub błąd CUDA zatrzymuje start;
+CPU wymaga jawnego `DEVICE="cpu"`. Trening, strojenie i ocena mają `workers=0`.
+Kod używa `pathlib`, a pliki konfiguracji eksperymentu są czytane jako UTF-8.
+
 [00_przygotuj_dane.ipynb](../pipelines/treningi/00_przygotuj_dane.ipynb) odświeża katalog HF,
 pokazuje wersje i liczności, a następnie przygotowuje wybrany zbiór przez `load_dataset(...,
 task="pig", prepare_splits=("train", "val"))`, `dataset.info()` i `dataset.create_yaml()`.
@@ -81,8 +90,9 @@ zawiera dokładną tożsamość zbioru oraz rewizję HF.
 Otwórz [01_szablon_treningu.ipynb](../pipelines/treningi/01_szablon_treningu.ipynb), wybierz jeden
 wariant i wklej ten sam identyfikator do jednej komórki konfiguracji. Możesz też skopiować szablon. Notebooki
 działają również z katalogu `pipelines/treningi/`. Szablon sprawdza przypiętą wersję Ultralytics,
-pokazuje jej domyślne opcje detekcji i wymaga zgodności danych przed startem. Używa klucza
-`runs/{GROUP}/{RUN_NAME}`, `every=0`, `save=True`, `save_period=-1` i `plots=True`. Wznawia
+pokazuje jej domyślne opcje detekcji i wymaga zgodności danych przed startem. Nowy run przekazuje
+krótkie `RUN_NAME` i `group=GROUP` do `enable_checkpoints()` i `save_result()`; API wybiera
+`training/{GROUP}/{RUN_NAME}`. Używa `every=0`, `save=True`, `save_period=-1` i `plots=True`. Wznawia
 tylko poprawny lokalny `last.pt`; ukończonego runu nie trenuje ponownie. `save_result()` publikuje
 końcowy wynik z `overwrite=False`, a osobna kontrola potwierdza zgodność plików na HF i pokazuje
 link albo informację o wyniku potwierdzonym tylko lokalnie. Podczas tej pracy wystarcza `hf auth login`
@@ -120,10 +130,22 @@ Albumentations; środowisko jest zapisane i sprawdzane. Identyczny ukończony st
 `augmentations=[]`. Geometria i oświetlenie dziedziczą tę samą wyłączoną bazę. Resize/letterbox pozostają
 przygotowaniem wejścia. `augment=False` samo nie wyłącza augmentacji treningowej.
 
-Tuner zapisuje lokalne natywne pliki pod `results/runs/detekcja_swin/_tuning/`: historię
+Nazewnictwo określa [AGENTS.md](../AGENTS.md#nazewnictwo-eksperymentu-porównania-detektorów-świń).
+`RUN_NAME=None` wylicza `{CONFIGURATION}-{AUGMENTATION}-{VARIANT}-e{EPOCHS}-b{BATCH}-s{SEED}`,
+np. `yolo11n-640-standard-baseline-e50-b8-s42`. Wariant tuned dodaje sumę pliku hiperparametrów.
+`RUN_NAME` w notebooku oceny wskazuje ten trening albo jego pełną referencję.
+`EVALUATION_NAME=None` wybiera `{SPLIT}-count-speed-01` dla oceny potomnej.
+Identyfikatory konfiguracji i augmentacji są takie same w tabelach, nazwach i metadanych.
+Istniejące wyniki, także w `results/runs/`, są odczytywane bez zmiany nazw i lokalizacji.
+
+Tuner zapisuje lokalne natywne pliki pod `results/training/detekcja_swin/_tuning/`: historię
 `tune_results.ndjson`, `best_hyperparameters.yaml` i protokół odtwarzający wybrane stałe parametry.
 Izolowana konfiguracja Ultralytics wyłącza publikację i integracje także w procesach potomnych.
 Próby nie używają `enable_checkpoints()` ani `save_result()` i nie są publikowane.
+`TUNE_NAME=None` wylicza nazwę ze zwycięzcy i budżetu, np.
+`yolo11n-640-standard-tune-adamw-i20-e40-b8-s42`. Kontrola konfiguracji pozwala też otworzyć
+istniejący katalog do odczytu; tylko jawna komórka startu wymaga nowej nazwy. Ścieżka
+`BEST_HYPERPARAMETERS` jest wypisywana względem repozytorium z separatorami `/`, także na Windows.
 
 Do szablonu przenieś ścieżkę `BEST_HYPERPARAMETERS`, zachowując `WINNER_RUN` wybranej augmentacji.
 Szablon sprawdza pochodzenie i zakres trzech liczb. Trening końcowy startuje przez `YOLO(MODEL)`

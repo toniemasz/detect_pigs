@@ -126,7 +126,7 @@ def evaluate_detector(result, dataset, *, split='val', device='cpu', output, con
             raise ValueError('Ocena wymaga etykiet YOLO jednej klasy świń 0.')
         counts.append(len(rows))
     model = result.load_model('best')
-    parameters = dict(imgsz=result.parameters()['imgsz'], device=device, batch=1, half=False,
+    parameters = dict(imgsz=result.parameters()['imgsz'], device=device, batch=1, half=False, workers=0,
                       rect=False, augment=False, iou=0.7, max_det=300, verbose=False)
     native = model.val(data=str(data), split=split, conf=0.001, plots=True,
                        project=str(output), name='ultralytics', exist_ok=False, **parameters)
@@ -156,7 +156,7 @@ def evaluate_detector(result, dataset, *, split='val', device='cpu', output, con
     hardware = torch.cuda.get_device_name(actual_device) if actual_device.type == 'cuda' else platform.processor() or platform.machine()
     protocol = dict(device=str(actual_device), hardware=hardware, host=platform.node(), platform=platform.platform(),
                     torch=torch.__version__, threads=torch.get_num_threads(), repeats=repeats, warmup_frames=1,
-                    batch=1, half=False, rect=False, augment=False, iou=0.7, max_det=300,
+                    batch=1, half=False, workers=0, rect=False, augment=False, iou=0.7, max_det=300,
                     confidence_grid=list(thresholds) if confidence is None else None,
                     threshold_rule='min_count_mae_then_lowest_confidence',
                     latency='Ultralytics speed, mean ms/frame, excludes file IO')

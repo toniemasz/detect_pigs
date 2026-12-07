@@ -3,6 +3,7 @@ from copy import deepcopy
 from importlib.metadata import PackageNotFoundError, version
 import json
 from pathlib import Path
+import platform
 from tempfile import TemporaryDirectory
 import tomllib
 from unittest.mock import patch
@@ -33,11 +34,36 @@ AUGMENTATION_KEYS = [*GEOMETRY, *LIGHTING, 'bgr', 'close_mosaic', 'augmentations
 
 
 def check_ultralytics():
-    requirements = tomllib.loads((settings.ROOT / 'pyproject.toml').read_text())['project']['optional-dependencies']['train']
+    requirements = tomllib.loads((settings.ROOT / 'pyproject.toml').read_text(encoding='utf-8'))['project']['optional-dependencies']['train']
     pinned = next(item.split('==')[1] for item in requirements if item.startswith('ultralytics=='))
     if version('ultralytics') != pinned:
         raise ValueError(f'Wymagany Ultralytics {pinned}.')
     return pinned
+
+
+def check_device(device):
+    import torch
+    from ultralytics.utils.torch_utils import select_device
+
+    value = str(device)
+    cuda = type(device) is int and device >= 0 or value.isdecimal() or value.startswith('cuda:') and value[5:].isdecimal()
+    if not cuda and value not in ('cpu', 'mps'):
+        raise ValueError('Wybierz jedną kartę, np. DEVICE = 0, albo jawnie cpu lub mps.')
+    try:
+        selected = select_device(device, verbose=False)
+        if cuda:
+            if selected.type != 'cuda':
+                raise RuntimeError('Wybrane urządzenie nie obsługuje CUDA.')
+            torch.ones(1, device=selected).sum().item()
+            properties = torch.cuda.get_device_properties(selected)
+            name, memory_gb = properties.name, round(properties.total_memory / 1024 ** 3, 2)
+        else:
+            if selected.type != value:
+                raise RuntimeError('Wybrane urządzenie jest niedostępne.')
+            name, memory_gb = platform.processor() or platform.machine(), None
+    except Exception as error:
+        raise RuntimeError('Kontrola urządzenia nie powiodła się. Sprawdź kernel, sterownik NVIDIA i PyTorch CUDA według 00_START_WINDOWS_NVIDIA.txt.') from error
+    return dict(device=str(selected), name=name, memory_gb=memory_gb, torch=str(torch.__version__), cuda=torch.version.cuda)
 
 
 def augmentation_parameters(variant):
@@ -96,6 +122,12 @@ def detector_run_name(configuration, augmentation, parameters, tuned_path=None):
     return f"{configuration}-{augmentation}-{variant}-e{parameters['epochs']}-b{parameters['batch']}-s{parameters['seed']}"
 
 
+def detector_tuning_name(winner, iterations, epochs):
+    metadata = winner.card['metadata']
+    parameters = winner.config['parameters']
+    return f"{metadata['configuration']}-{metadata['augmentation']}-tune-adamw-i{iterations}-e{epochs}-b{parameters['batch']}-s{parameters['seed']}"
+
+
 def same_environment(result):
     current = augmentation_environment()
     recorded = (result.card.get('metadata') or {}).get('environment')
@@ -146,13 +178,13 @@ def validate_existing(result, dataset, model, parameters):
 
 def read_tuned_parameters(path, winner, dataset):
     path = Path(path).resolve()
-    protocol = json.loads((path.parent / 'protocol.json').read_text())
+    protocol = json.loads((path.parent / 'protocol.json').read_text(encoding='utf-8'))
     if (not protocol.get('completed') or protocol['model'] != winner.config['model'] or protocol['data'] != dataset.identity or
             protocol['baseline_parameters'] != winner.config['parameters'] or
             protocol['source_sha256'] != winner.config['source_sha256'] or
             protocol['environment'] != augmentation_environment() or protocol['best_sha256'] != digest(path)):
         raise ValueError('Wynik tunera nie odpowiada wybranemu baseline lub zmieniono pliki.')
-    parameters = yaml.safe_load(path.read_text())
+    parameters = yaml.safe_load(path.read_text(encoding='utf-8'))
     if set(parameters) != set(SPACE):
         raise ValueError('Tuner może zmieniać tylko lr0, lrf i weight_decay.')
     if any(type(parameters[key]) not in (int, float) or not low <= parameters[key] <= high
@@ -169,7 +201,7 @@ def local_tuning():
     isolated = {key: False if isinstance(value, bool) else value for key, value in saved.items()}
     isolated.update(api_key='', openai_api_key='')
     with TemporaryDirectory(prefix='detector-tuning-') as folder:
-        Path(folder, 'settings.json').write_text(json.dumps(isolated))
+        Path(folder, 'settings.json').write_text(json.dumps(isolated), encoding='utf-8')
         environment = dict(YOLO_CONFIG_DIR=folder, ULTRALYTICS_API_KEY='', WANDB_MODE='disabled',
                            COMET_MODE='DISABLED', YOLO_AUTOINSTALL='false')
         try:
@@ -183,5 +215,5 @@ def local_tuning():
 
 
 def tuning_trials(directory):
-    records = [json.loads(line) for line in Path(directory, 'tune_results.ndjson').read_text().splitlines() if line.strip()]
+    records = [json.loads(line) for line in Path(directory, 'tune_results.ndjson').read_text(encoding='utf-8').splitlines() if line.strip()]
     return pd.json_normalize(records)

@@ -10,6 +10,7 @@ Porównanie detektorów świń: [przygotowanie danych](../pipelines/treningi/00_
 [jeden trening](../pipelines/treningi/01_szablon_treningu.ipynb),
 [ocena i porównanie](../pipelines/treningi/02_porownanie_detektorow.ipynb),
 [strojenie zwycięzcy](../pipelines/treningi/03_strojenie_detektora.ipynb).
+Przed nimi przeczytaj [instrukcję Windows i NVIDIA/CUDA](../pipelines/treningi/00_START_WINDOWS_NVIDIA.txt).
 Szczegóły konfiguracji i kolejność wyboru opisuje [instrukcja treningu](TRAINING.md#porównanie-detektorów-świń).
 
 | Plik | Zastosowanie |
