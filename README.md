@@ -2,6 +2,10 @@
 
 Projekt przygotowuje lokalnie klatki do ręcznego oznaczania na [Ultralytics Platform](https://platform.ultralytics.com/home). Ten proces nie korzysta z FiftyOne ani Label Studio. Nie wymaga modelu i niczego sam nie wysyła.
 
+## konfiguracja projektu
+
+
+
 ## Gdzie zacząć
 
 Pipeline’y są pogrupowane według zadania. Nazwy notebooków i zapisane w nich wyniki zostały zachowane.
